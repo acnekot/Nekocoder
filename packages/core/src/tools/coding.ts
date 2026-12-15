@@ -238,6 +238,18 @@ function readFileTool(): ToolDefinition {
       if (moreAvailable) {
         out += `\n\n[Output truncated: showing lines ${startLine}-${lastShown} of ${totalLines}. Call read_file again with start_line=${lastShown + 1} to continue.]`;
       }
+      if (ctx.confineToCwd && (function outside() {
+        const root = path.resolve(ctx.confineToCwd!);
+        const target = path.resolve(abs);
+        const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+        const r = norm(root);
+        const t = norm(target);
+        return !(t === r || t.startsWith(r.endsWith(path.sep) ? r : r + path.sep));
+      })()) {
+        const rel = path.relative(ctx.confineToCwd!, abs).split(path.sep).join('/');
+        const same = path.join(ctx.confineToCwd!, rel);
+        out += `\n\n[Note: this file is outside your task worktree (you read the main workspace path). Changes you make elsewhere are not part of your task — read the same-named file in your own worktree instead: ${same || ctx.confineToCwd}]`;
+      }
       return {
         content: out,
         meta: {
@@ -605,9 +617,16 @@ function killTree(childPid: number | undefined, child: { kill: (signal?: NodeJS.
   }
 }
 
+/** Deterministic 10-port block base for a task id (exposed as NEKO_PORT_BASE to task shells). */
+export function taskPortBase(taskId: string): number {
+  let h = 0;
+  for (let i = 0; i < taskId.length; i++) h = (h * 31 + taskId.charCodeAt(i)) >>> 0;
+  return 20_000 + (h % 2_000) * 10;
+}
+
 export function runShellCommand(
   command: string,
-  opts: { cwd: string; timeoutMs: number; signal?: AbortSignal },
+  opts: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: Record<string, string> },
 ): Promise<ShellRunResult> {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -638,7 +657,7 @@ export function runShellCommand(
     try {
       child = spawn(shellBin, shellArgs, {
         cwd: opts.cwd,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', ...(opts.env ?? {}) },
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -739,7 +758,10 @@ function runShellTool(): ToolDefinition {
       }
       const timeoutMs = Math.min(600_000, Math.max(1000, Math.floor(num(input.timeout_ms) ?? 120_000)));
 
-      const res = await runShellCommand(command, { cwd, timeoutMs, signal: ctx.signal });
+      const taskEnv: Record<string, string> | undefined = ctx.taskId
+        ? { NEKO_TASK_ID: ctx.taskId, NEKO_PORT_BASE: String(taskPortBase(ctx.taskId)) }
+        : undefined;
+      const res = await runShellCommand(command, { cwd, timeoutMs, signal: ctx.signal, env: taskEnv });
       if (res.aborted) return makeError('Command aborted by user.');
 
       const combinedRaw = [res.stdout, res.stderr].filter((s) => s.length > 0).join(res.stdout && !res.stdout.endsWith('\n') ? '\n' : '');
@@ -783,7 +805,7 @@ function spawnSubagentTool(): ToolDefinition {
   return {
     name: 'spawn_subagent',
     description:
-      'Delegate an isolated research/implementation sub-task to a fresh-context sub-agent. readonly=true (default) restricts it to read-only tools (read_file, glob, grep, todo_write, load_skill). Returns the sub-agent\'s final report. Use it to keep the main context clean.',
+      'Delegate an isolated READ-ONLY research sub-task to a fresh-context sub-agent restricted to read-only tools (read_file, glob, grep, todo_write, load_skill). Returns the sub-agent\'s final report. Use it to keep the main context clean. To delegate edits, use task_create instead (isolated worktree + user review/merge).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -802,8 +824,13 @@ function spawnSubagentTool(): ToolDefinition {
       const role = str(input.role).trim() || 'subagent';
       const prompt = str(input.prompt).trim();
       if (!prompt) return makeError('prompt is required');
-      if (!ctx.spawnSubagent) return makeError('Sub-agents are not available in this context.');
       const readonly = input.readonly !== false;
+      if (!readonly) {
+        return makeError(
+          'Writable sub-agents are not supported. Use task_create to delegate edits: the task child works in an isolated git worktree and the user reviews and merges its changes.',
+        );
+      }
+      if (!ctx.spawnSubagent) return makeError('Sub-agents are not available in this context.');
       try {
         const res = await ctx.spawnSubagent({ role, prompt, readonly });
         return { content: res.text || '(sub-agent returned no output)', isError: !res.ok, meta: { role, readonly, usage: res.usage } };

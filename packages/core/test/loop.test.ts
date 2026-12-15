@@ -23,7 +23,28 @@ async function scriptedServer(queue: Array<MockResponse | ((req: RecordedRequest
   });
 }
 
-const CANONICAL = ['read_file', 'glob', 'grep', 'edit_file', 'write_file', 'run_shell', 'spawn_subagent', 'todo_write', 'load_skill'];
+const CANONICAL = [
+  'read_file',
+  'glob',
+  'grep',
+  'edit_file',
+  'write_file',
+  'run_shell',
+  'spawn_subagent',
+  'todo_write',
+  'load_skill',
+  'task_create',
+  'task_status',
+  'task_wait',
+  'task_message',
+  'task_cancel',
+  'task_diff',
+  'task_comment',
+  'swarm_plan',
+  'board_post',
+  'board_read',
+  'send_message',
+];
 
 test('loop: read_file → final answer, session persistence, cost & context stats', async () => {
   const ws = makeTempDir('neko-ws-');
@@ -321,6 +342,8 @@ test('loop: auto-compaction at the hard limit — summarize call, rebuilt histor
     const cfg = mockConfig(cfgDir, server.url, { context: { softLimit: 3600, hardLimit: 4000, hotTailTokens: 300, keepRecentScreenshots: 3 } });
     const events: AgentEvent[] = [];
     const { loop } = await AgentLoop.fromConfig({ cwd: ws, config: cfg, emit: (e) => events.push(e) });
+    // Keep the base request small so the tight token budget below isolates compaction behavior.
+    loop.tasksEnabled = false;
 
     const stop1 = await loop.submit(user1);
     assert.equal(stop1, 'end_turn');
@@ -400,14 +423,15 @@ test('loop: overflow guard shrinks an oversized tool result before it hits the h
   // 600 lines × 80 chars = 48KB → read_file caps at 40KB (~10k tokens estimated)
   writeFileAt(ws, 'big.txt', Array.from({ length: 600 }, (_, i) => `${String(i + 1).padStart(4, '0')}-${'x'.repeat(75)}`).join('\n'));
   const server = await scriptedServer([
-    anthropicResponse({ toolCalls: [{ id: 'r1', name: 'read_file', input: { path: 'big.txt' } }], usage: { input: 2013, output: 20, cacheRead: 0, cacheWrite: 0 } }),
+    anthropicResponse({ toolCalls: [{ id: 'r1', name: 'read_file', input: { path: 'big.txt' } }], usage: { input: 2230, output: 20, cacheRead: 0, cacheWrite: 0 } }),
     anthropicResponse({ text: 'I see only a truncated excerpt.' }),
   ]);
   try {
     const cfgDir = makeTempDir('neko-cfg-');
-    const cfg = mockConfig(cfgDir, server.url, { context: { softLimit: 2250, hardLimit: 2500, hotTailTokens: 200, keepRecentScreenshots: 3 } });
+    const cfg = mockConfig(cfgDir, server.url, { context: { softLimit: 2400, hardLimit: 2650, hotTailTokens: 200, keepRecentScreenshots: 3 } });
     const events: AgentEvent[] = [];
     const { loop } = await AgentLoop.fromConfig({ cwd: ws, config: cfg, emit: (e) => events.push(e) });
+    loop.tasksEnabled = false;
     const stop = await loop.submit('read big.txt');
     assert.equal(stop, 'end_turn');
 

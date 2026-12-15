@@ -28,6 +28,10 @@ export interface SessionMeta {
   model: string;
   version: string;
   title?: string;
+  /** parent session id for child agents (sub-agents and delegated task children) */
+  parentSessionId?: string;
+  /** task id for delegated task child sessions (hidden from /resume) */
+  taskId?: string;
 }
 
 export interface LoadedSession {
@@ -130,7 +134,15 @@ export class SessionStore {
     fs.mkdirSync(this.tempDir, { recursive: true });
   }
 
-  static create(opts: { configDir: string; cwd: string; model: string; version?: string; id?: string }): SessionStore {
+  static create(opts: {
+    configDir: string;
+    cwd: string;
+    model: string;
+    version?: string;
+    id?: string;
+    parentSessionId?: string;
+    taskId?: string;
+  }): SessionStore {
     const id = opts.id ?? generateSessionId();
     const meta: SessionMeta = {
       id,
@@ -139,8 +151,11 @@ export class SessionStore {
       model: opts.model,
       version: opts.version ?? '0.1.0',
     };
+    if (opts.parentSessionId) meta.parentSessionId = opts.parentSessionId;
+    if (opts.taskId) meta.taskId = opts.taskId;
     const store = new SessionStore(opts.configDir, id, meta);
-    store.append({ type: 'session_meta', ...meta });
+    const entry: SessionEntry = { type: 'session_meta', ...meta };
+    store.append(entry);
     return store;
   }
 
@@ -156,7 +171,16 @@ export class SessionStore {
       try {
         const entry = JSON.parse(line) as SessionEntry;
         if (entry.type === 'session_meta') {
-          meta = { id: entry.id, createdAt: entry.createdAt, cwd: entry.cwd, model: entry.model, version: entry.version, title: entry.title };
+          meta = {
+            id: entry.id,
+            createdAt: entry.createdAt,
+            cwd: entry.cwd,
+            model: entry.model,
+            version: entry.version,
+            title: entry.title,
+            ...(entry.parentSessionId ? { parentSessionId: entry.parentSessionId } : {}),
+            ...(entry.taskId ? { taskId: entry.taskId } : {}),
+          };
           break;
         }
       } catch {
@@ -167,6 +191,26 @@ export class SessionStore {
       meta = { id, createdAt: Date.now(), cwd: process.cwd(), model: '', version: '0.1.0' };
     }
     return new SessionStore(configDir, id, meta);
+  }
+
+  /** True when the JSONL file belongs to a child agent session (delegated task or sub-agent). */
+  static isChildSessionFile(filePath: string): boolean {
+    try {
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(4096);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        const firstLine = buf.subarray(0, n).toString('utf8').split('\n')[0] ?? '';
+        if (!firstLine.trim()) return false;
+        const entry = JSON.parse(firstLine) as Partial<Extract<SessionEntry, { type: 'session_meta' }>>;
+        if (entry.type !== 'session_meta') return false;
+        return Boolean(entry.taskId || entry.parentSessionId);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
   }
 
   static list(configDir: string): SessionSummary[] {
@@ -180,6 +224,8 @@ export class SessionStore {
     const summaries: SessionSummary[] = [];
     for (const file of files) {
       const filePath = path.join(root, file);
+      // P0: child sessions (delegated task children and sub-agents) never show up in /resume.
+      if (SessionStore.isChildSessionFile(filePath)) continue;
       const id = file.slice(0, -'.jsonl'.length);
       let meta: SessionMeta | null = null;
       let title = '';
@@ -200,7 +246,16 @@ export class SessionStore {
             continue;
           }
           if (entry.type === 'session_meta') {
-            meta = { id: entry.id, createdAt: entry.createdAt, cwd: entry.cwd, model: entry.model, version: entry.version, title: entry.title };
+            meta = {
+              id: entry.id,
+              createdAt: entry.createdAt,
+              cwd: entry.cwd,
+              model: entry.model,
+              version: entry.version,
+              title: entry.title,
+              ...(entry.parentSessionId ? { parentSessionId: entry.parentSessionId } : {}),
+              ...(entry.taskId ? { taskId: entry.taskId } : {}),
+            };
             model = entry.model;
             createdAt = entry.createdAt;
             title = entry.title ?? '';
@@ -321,7 +376,16 @@ export class SessionStore {
       }
       switch (entry.type) {
         case 'session_meta':
-          result.meta = { id: entry.id, createdAt: entry.createdAt, cwd: entry.cwd, model: entry.model, version: entry.version, title: entry.title };
+          result.meta = {
+            id: entry.id,
+            createdAt: entry.createdAt,
+            cwd: entry.cwd,
+            model: entry.model,
+            version: entry.version,
+            title: entry.title,
+            ...(entry.parentSessionId ? { parentSessionId: entry.parentSessionId } : {}),
+            ...(entry.taskId ? { taskId: entry.taskId } : {}),
+          };
           result.stats = createStats(entry.createdAt);
           result.model = entry.model;
           break;
@@ -362,6 +426,23 @@ export class SessionStore {
           if (entry.mode) result.mode = entry.mode;
           if (typeof entry.guiEnabled === 'boolean') result.guiEnabled = entry.guiEnabled;
           if (entry.title && result.meta) result.meta.title = entry.title;
+          break;
+        case 'event':
+          if (entry.name === 'child_usage' && entry.data && typeof entry.data === 'object') {
+            const d = entry.data as { usage?: Usage; costUsd?: number };
+            if (d.usage) {
+              const prev = result.stats.tasks ?? { usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, costUsd: 0 };
+              result.stats.tasks = {
+                usage: {
+                  inputTokens: prev.usage.inputTokens + (d.usage.inputTokens ?? 0),
+                  outputTokens: prev.usage.outputTokens + (d.usage.outputTokens ?? 0),
+                  cacheReadTokens: prev.usage.cacheReadTokens + (d.usage.cacheReadTokens ?? 0),
+                  cacheWriteTokens: prev.usage.cacheWriteTokens + (d.usage.cacheWriteTokens ?? 0),
+                },
+                costUsd: prev.costUsd + (d.costUsd ?? 0),
+              };
+            }
+          }
           break;
         default:
           break;

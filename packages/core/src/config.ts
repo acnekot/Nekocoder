@@ -8,12 +8,15 @@ import type {
   ContextConfig,
   GuiConfig,
   MCPServerConfig,
+  MergeStrategy,
   ModelConfig,
   NekoConfig,
   PermissionConfig,
   Pricing,
   ProjectSettings,
   ProviderConfig,
+  SwarmConfig,
+  TasksConfig,
 } from './types.ts';
 import { DEFAULT_SHELL_WHITELIST } from './security/permissions.ts';
 
@@ -45,6 +48,81 @@ export function defaultGuiConfig(): GuiConfig {
     autoPauseOnHuman: true,
     humanMoveThresholdPx: 20,
   };
+}
+
+export function defaultTasksConfig(): TasksConfig {
+  return {
+    maxConcurrent: 2,
+    baseRef: 'head',
+    copyIgnored: [],
+    linkDirs: [],
+    setup: [],
+    verify: '',
+    mergeStrategy: 'apply',
+    preReview: false,
+    mcpAllowlist: [],
+    keepBranches: false,
+    cleanupDays: 30,
+    shadowMaxFiles: 20_000,
+    defaults: { maxTurns: 40, timeoutMin: 60 },
+  };
+}
+
+export function defaultSwarmConfig(): SwarmConfig {
+  return { maxAgents: 4, maxMessagesPerTask: 50, unblockOn: 'merged' };
+}
+
+function stringArray(v: unknown): string[] | null {
+  return Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string') : null;
+}
+
+function pickStr<T extends string>(v: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fallback;
+}
+
+/** Merge a partial tasks config object (from config.json or project settings) onto a base. */
+export function mergeTasksConfig(base: TasksConfig, raw: unknown): TasksConfig {
+  if (!isRecord(raw)) return { ...base, defaults: { ...base.defaults } };
+  const out: TasksConfig = { ...base, defaults: { ...base.defaults } };
+  if (typeof raw.maxConcurrent === 'number' && Number.isFinite(raw.maxConcurrent)) {
+    out.maxConcurrent = Math.min(8, Math.max(1, Math.floor(raw.maxConcurrent)));
+  }
+  out.baseRef = pickStr(raw.baseRef, ['head', 'snapshot'] as const, base.baseRef);
+  const copyIgnored = stringArray(raw.copyIgnored);
+  if (copyIgnored) out.copyIgnored = copyIgnored;
+  const linkDirs = stringArray(raw.linkDirs);
+  if (linkDirs) out.linkDirs = linkDirs;
+  const setup = stringArray(raw.setup);
+  if (setup) out.setup = setup;
+  if (typeof raw.verify === 'string') out.verify = raw.verify;
+  out.mergeStrategy = pickStr(raw.mergeStrategy, ['apply', 'apply-commit', 'merge', 'squash'] as const, base.mergeStrategy) as MergeStrategy;
+  if (typeof raw.preReview === 'boolean') out.preReview = raw.preReview;
+  const mcpAllowlist = stringArray(raw.mcpAllowlist);
+  if (mcpAllowlist) out.mcpAllowlist = mcpAllowlist;
+  if (typeof raw.keepBranches === 'boolean') out.keepBranches = raw.keepBranches;
+  if (typeof raw.cleanupDays === 'number' && Number.isFinite(raw.cleanupDays) && raw.cleanupDays >= 0) out.cleanupDays = raw.cleanupDays;
+  if (typeof raw.shadowMaxFiles === 'number' && Number.isFinite(raw.shadowMaxFiles) && raw.shadowMaxFiles > 0) {
+    out.shadowMaxFiles = Math.floor(raw.shadowMaxFiles);
+  }
+  if (isRecord(raw.defaults)) {
+    const d = raw.defaults;
+    if (typeof d.maxTurns === 'number' && d.maxTurns > 0) out.defaults.maxTurns = Math.floor(d.maxTurns);
+    if (typeof d.timeoutMin === 'number' && d.timeoutMin > 0) out.defaults.timeoutMin = d.timeoutMin;
+    if (typeof d.maxCostUsd === 'number' && d.maxCostUsd > 0) out.defaults.maxCostUsd = d.maxCostUsd;
+    if (typeof d.maxTokens === 'number' && d.maxTokens > 0) out.defaults.maxTokens = Math.floor(d.maxTokens);
+  }
+  return out;
+}
+
+export function mergeSwarmConfig(base: SwarmConfig, raw: unknown): SwarmConfig {
+  if (!isRecord(raw)) return { ...base };
+  const out = { ...base };
+  if (typeof raw.maxAgents === 'number' && Number.isFinite(raw.maxAgents)) out.maxAgents = Math.min(16, Math.max(1, Math.floor(raw.maxAgents)));
+  if (typeof raw.maxMessagesPerTask === 'number' && Number.isFinite(raw.maxMessagesPerTask) && raw.maxMessagesPerTask >= 0) {
+    out.maxMessagesPerTask = Math.floor(raw.maxMessagesPerTask);
+  }
+  out.unblockOn = pickStr(raw.unblockOn, ['merged', 'review'] as const, base.unblockOn);
+  return out;
 }
 
 export function defaultModels(): Record<string, ModelConfig> {
@@ -104,6 +182,8 @@ export function defaultConfig(configDir: string = getConfigDir()): NekoConfig {
     pricing: {},
     ignore: [],
     mcpServers: {},
+    tasks: defaultTasksConfig(),
+    swarm: defaultSwarmConfig(),
     configDir,
   };
 }
@@ -205,6 +285,9 @@ function mergeConfig(base: NekoConfig, file: Record<string, unknown>, fileDir: s
     cfg.ignore = [...cfg.ignore, ...file.ignore.filter((s): s is string => typeof s === 'string')];
   }
 
+  if (isRecord(file.tasks)) cfg.tasks = mergeTasksConfig(base.tasks, file.tasks);
+  if (isRecord(file.swarm)) cfg.swarm = mergeSwarmConfig(base.swarm, file.swarm);
+
   return cfg;
 }
 
@@ -278,6 +361,8 @@ export function saveConfig(cfg: NekoConfig, configDir: string = cfg.configDir ??
     pricing: cfg.pricing ?? {},
   };
   if (Object.keys(cfg.mcpServers).length) toWrite.mcpServers = cfg.mcpServers;
+  if (cfg.tasks) toWrite.tasks = cfg.tasks;
+  if (cfg.swarm) toWrite.swarm = cfg.swarm;
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(toWrite, null, 2) + '\n', 'utf8');
 }
 
@@ -304,6 +389,8 @@ export function ensureConfigDir(configDir: string = getConfigDir()): NekoConfig 
       gui: def.gui,
       maxTurns: def.maxTurns,
       pricing: def.pricing ?? {},
+      tasks: def.tasks,
+      swarm: def.swarm,
     }, null, 2) + '\n', 'utf8');
   }
   const rulesPath = path.join(dir, 'NEKO.md');
@@ -359,6 +446,7 @@ export function loadProjectSettings(cwd: string): ProjectSettings {
   if (Array.isArray(parsed.ignore)) ps.ignore = parsed.ignore.filter((s): s is string => typeof s === 'string');
   if (typeof parsed.model === 'string') ps.model = parsed.model;
   if (isRecord(parsed.gui)) ps.gui = parsed.gui as Partial<GuiConfig>;
+  if (isRecord(parsed.tasks)) ps.tasks = parsed.tasks as Partial<TasksConfig>;
   if (isRecord(parsed.mcpServers)) {
     const servers: Record<string, MCPServerConfig> = {};
     for (const [name, raw] of Object.entries(parsed.mcpServers)) {
@@ -390,6 +478,10 @@ export function applyProjectSettings(base: NekoConfig, cwd: string): NekoConfig 
     mcpServers: { ...base.mcpServers, ...(ps.mcpServers ?? {}) },
     gui: { ...base.gui, ...(ps.gui ?? {}) },
   };
+  if (ps.tasks) {
+    // Project settings only override the fields they actually specify.
+    cfg.tasks = mergeTasksConfig(base.tasks ?? defaultTasksConfig(), ps.tasks);
+  }
   if (ps.model && cfg.models[ps.model]) cfg.defaultModel = ps.model;
   return cfg;
 }

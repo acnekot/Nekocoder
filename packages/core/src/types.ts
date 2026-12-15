@@ -56,7 +56,7 @@ export interface ToolResultBlock {
 
 export type ContentBlock = TextBlock | ThinkingBlock | ImageBlock | ToolUseBlock | ToolResultBlock;
 
-export type MessageKind = 'user' | 'tool_result' | 'environment' | 'compaction' | 'reminder' | 'screenshot' | 'synthetic';
+export type MessageKind = 'user' | 'tool_result' | 'environment' | 'compaction' | 'reminder' | 'screenshot' | 'synthetic' | 'task_updates';
 
 export interface MessageMeta {
   kind?: MessageKind;
@@ -91,6 +91,11 @@ export interface Pricing {
   cacheWritePerM?: number;
 }
 
+export interface TaskUsageStats {
+  usage: Usage;
+  costUsd: number;
+}
+
 export interface SessionStats {
   inputTokens: number;
   outputTokens: number;
@@ -104,6 +109,16 @@ export interface SessionStats {
   lastCacheHitRate: number;
   startedAt: number;
   updatedAt: number;
+  /** usage accumulated by delegated tasks / sub-agents (not included in the main counters above) */
+  tasks: TaskUsageStats;
+}
+
+export interface TaskCostLine {
+  id: string;
+  title: string;
+  usage: Usage;
+  costUsd: number;
+  cacheHitRate: number;
 }
 
 export interface CostSummary {
@@ -111,6 +126,8 @@ export interface CostSummary {
   cacheHitRate: number;
   byModel: Record<string, { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number; requests: number }>;
   pricingKnown: boolean;
+  /** per-task usage breakdown (present when the host tracks tasks) */
+  tasks?: { usage: Usage; costUsd: number; items: TaskCostLine[] };
 }
 
 export type StopReason = 'end_turn' | 'tool_use' | 'max_tokens' | 'stop_sequence' | 'aborted' | 'error' | 'refusal' | (string & {});
@@ -233,6 +250,43 @@ export interface PermissionConfig {
   shellWhitelist: string[];
 }
 
+export type MergeStrategy = 'apply' | 'apply-commit' | 'merge' | 'squash';
+
+export interface TaskDefaultsConfig {
+  maxTurns: number;
+  timeoutMin: number;
+  maxCostUsd?: number;
+  maxTokens?: number;
+}
+
+export interface TasksConfig {
+  /** maximum number of tasks running (agent turns) at the same time */
+  maxConcurrent: number;
+  /** where a task worktree branches from: current HEAD or a snapshot of dirty changes */
+  baseRef: 'head' | 'snapshot';
+  /** gitignored files to copy into the task worktree (e.g. [".env"]) */
+  copyIgnored: string[];
+  /** main-workspace directories to link into the task worktree (e.g. ["node_modules"]) */
+  linkDirs: string[];
+  /** setup commands run in the worktree before the child agent starts */
+  setup: string[];
+  /** verify command run in the worktree when the child reports (e.g. "npm test") */
+  verify: string;
+  mergeStrategy: MergeStrategy;
+  preReview: boolean;
+  mcpAllowlist: string[];
+  keepBranches: boolean;
+  cleanupDays: number;
+  shadowMaxFiles: number;
+  defaults: TaskDefaultsConfig;
+}
+
+export interface SwarmConfig {
+  maxAgents: number;
+  maxMessagesPerTask: number;
+  unblockOn: 'merged' | 'review';
+}
+
 export interface NekoConfig {
   defaultModel: string;
   models: Record<string, ModelConfig>;
@@ -247,6 +301,10 @@ export interface NekoConfig {
   ignore: string[];
   /** MCP servers from project settings */
   mcpServers: Record<string, MCPServerConfig>;
+  /** task delegation configuration */
+  tasks: TasksConfig;
+  /** swarm (multi-agent) configuration */
+  swarm: SwarmConfig;
   /** resolved config directory (default ~/.nekocoder) */
   configDir: string;
   raw?: unknown;
@@ -266,12 +324,189 @@ export interface ProjectSettings {
   mcpServers?: Record<string, MCPServerConfig>;
   model?: string;
   gui?: Partial<GuiConfig>;
+  tasks?: Partial<TasksConfig>;
+}
+
+// ───────────────────────────── Tasks (delegation + PR-style review) ─────────────────────────────
+
+export type TaskState =
+  | 'queued'
+  | 'running'
+  | 'blocked'
+  | 'review'
+  | 'merging'
+  | 'merged'
+  | 'rejected'
+  | 'failed'
+  | 'cancelled'
+  | 'conflicted'
+  | 'interrupted';
+
+export type TaskMode = 'readonly' | 'edit';
+
+export interface TaskMeta {
+  id: string;
+  title: string;
+  parentSessionId: string;
+  repoKey: string;
+  /** resolved base commit the task branch forks from */
+  baseRef: string;
+  branch: string;
+  worktree: string | null;
+  childSessionId: string;
+  mode: TaskMode;
+  model?: string;
+  /** file globs this task owns (swarm ownership claims) */
+  scope?: string[];
+  dependsOn?: string[];
+  swarmId?: string;
+  createdAt: string;
+  /** swarm role name */
+  role?: string;
+  /** absolute main workspace path (needed by CLI task subcommands) */
+  repoRoot?: string;
+  /** non-git workspace isolated through a shadow git repository */
+  shadow?: boolean;
+}
+
+export interface TaskBrief {
+  goal: string;
+  context: string;
+  acceptance: string[];
+  constraints?: string[];
+}
+
+export interface TaskTestResult {
+  command: string;
+  result: 'pass' | 'fail' | 'not_run';
+  note?: string;
+}
+
+export interface TaskReport {
+  summary: string;
+  filesChanged: string[];
+  tests: TaskTestResult[];
+  openQuestions: string[];
+  risks: string[];
+}
+
+export interface HunkRef {
+  file: string;
+  /** hunk header, e.g. "@@ -12,6 +12,7 @@" */
+  hunk: string;
+  /** stable hunk key: file + old start + content hash */
+  key?: string;
+  /** optional reason a hunk was rejected (forwarded to the child on request-changes) */
+  reason?: string;
+}
+
+export type TaskEntry =
+  | { type: 'task_meta'; ts: string; meta: TaskMeta }
+  | { type: 'state'; ts: string; from: TaskState; to: TaskState; reason?: string }
+  | { type: 'brief'; ts: string; round: number; brief: TaskBrief }
+  | { type: 'report'; ts: string; round: number; report: TaskReport; commit: string }
+  | { type: 'review_comment'; ts: string; round: number; id: string; file: string; hunk?: string; line?: number; body: string; outdated?: boolean; by?: 'user' | 'ai' }
+  | { type: 'decision'; ts: string; round: number; accepted: HunkRef[]; rejected: HunkRef[] }
+  | { type: 'usage'; ts: string; usage: Usage; costUsd: number }
+  | { type: 'merge'; ts: string; strategy: MergeStrategy; result: 'applied' | 'conflict'; files: string[] }
+  | { type: 'question'; ts: string; round: number; question: string }
+  | { type: 'stale'; ts: string; files: string[] };
+
+export interface TaskFileStat {
+  path: string;
+  additions: number;
+  deletions: number;
+  status: 'accepted' | 'rejected' | 'undecided';
+}
+
+export interface TaskInfo {
+  id: string;
+  title: string;
+  state: TaskState;
+  mode: TaskMode;
+  round: number;
+  parentSessionId: string;
+  repoKey: string;
+  branch: string;
+  worktree: string | null;
+  childSessionId: string;
+  dependsOn?: string[];
+  swarmId?: string;
+  role?: string;
+  model?: string;
+  scope?: string[];
+  files: TaskFileStat[];
+  additions: number;
+  deletions: number;
+  costUsd: number;
+  usage: Usage;
+  stale: boolean;
+  verify?: { command: string; result: 'pass' | 'fail'; note?: string };
+  conflictFiles?: string[];
+  lastMessage?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface TaskBriefInput {
+  goal: string;
+  context?: string;
+  acceptance?: string[];
+  constraints?: string[];
+}
+
+export interface TaskCreateInput {
+  title: string;
+  brief: TaskBriefInput;
+  scope?: string[];
+  mode?: TaskMode;
+  model?: string;
+  dependsOn?: string[];
+  agent?: string;
+  role?: string;
+  swarmId?: string;
+}
+
+export interface SwarmRolePlan {
+  name: string;
+  title?: string;
+  brief: TaskBriefInput;
+  owns?: string[];
+  dependsOn?: string[];
+  mode?: TaskMode;
+  model?: string;
+}
+
+export interface SwarmPlanInput {
+  goal: string;
+  roles: SwarmRolePlan[];
+  swarmId?: string;
+}
+
+/**
+ * Task API exposed to tools through ToolContext. The main agent receives an
+ * unbound implementation; task child agents receive one bound to their own id.
+ */
+export interface TaskToolApi {
+  create(input: TaskCreateInput): Promise<TaskInfo>;
+  status(id?: string): TaskInfo[];
+  wait(selector: { id?: string; ids?: string[]; swarmId?: string }, timeoutMs?: number): Promise<{ tasks: TaskInfo[]; timedOut: boolean }>;
+  message(id: string, message: string): Promise<string>;
+  cancel(id: string): Promise<string>;
+  diff(id: string, opts?: { round?: number; interdiff?: boolean }): Promise<{ patch: string; files: string[]; error?: string }>;
+  comment(id: string, input: { file?: string; line?: number; hunk?: string; body: string; by?: 'user' | 'ai' }): Promise<string>;
+  report(report: TaskReport): Promise<string>;
+  ask(question: string): Promise<string>;
+  boardPost(topic: string, body: string): Promise<string>;
+  boardRead(topic?: string, since?: number): Promise<string>;
+  sendMessage(to: string, body: string): Promise<string>;
+  swarmPlan(input: SwarmPlanInput): Promise<string>;
 }
 
 // ───────────────────────────── Tools ─────────────────────────────
 
 export type PermissionLevel = 'L0' | 'L1' | 'L2' | 'L3';
-export type ToolCategory = 'coding' | 'orchestration' | 'skill' | 'gui' | 'mcp';
+export type ToolCategory = 'coding' | 'orchestration' | 'skill' | 'gui' | 'mcp' | 'task';
 
 export interface TodoItem {
   id: string;
@@ -294,6 +529,12 @@ export interface ToolContext {
   emit: (event: AgentEvent) => void;
   spawnSubagent?: (req: SubagentRequest) => Promise<SubagentResult>;
   callMcpTool?: (fullName: string, input: Record<string, unknown>) => Promise<string>;
+  /** task API (main agent: manager API; task child: bound to its own task) */
+  tasks?: TaskToolApi;
+  /** id of the task this agent is executing (task children only) */
+  taskId?: string;
+  /** directory edits are hard-confined to (task worktree) */
+  confineToCwd?: string;
 }
 
 export interface SubagentRequest {
@@ -367,9 +608,13 @@ export interface PermissionRequest {
   diff?: string;
   /** extra warning text (L3 danger, outside-workspace writes, ...) */
   warning?: string;
+  /** set when the request comes from a delegated task child agent */
+  taskId?: string;
+  taskTitle?: string;
 }
 
-export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny' | 'edit';
+/** `allow_task` = allow this command pattern for this task only (extends its session permissions). */
+export type ApprovalDecision = 'allow_once' | 'allow_session' | 'allow_task' | 'deny' | 'edit';
 
 export interface PermissionResponse {
   decision: ApprovalDecision;
@@ -408,7 +653,7 @@ export interface ContextInfo {
 // ───────────────────────────── Sessions ─────────────────────────────
 
 export type SessionEntry =
-  | { type: 'session_meta'; id: string; createdAt: number; cwd: string; model: string; version: string; title?: string }
+  | { type: 'session_meta'; id: string; createdAt: number; cwd: string; model: string; version: string; title?: string; parentSessionId?: string; taskId?: string }
   | { type: 'message'; ts: number; message: Message }
   | { type: 'usage'; ts: number; model: string; usage: Usage; requestTokens?: number; costUsd?: number }
   | { type: 'compaction'; ts: number; summary: string; coldMessageCount: number; hotTailStart: number; tokensBefore: number; tokensAfter: number; reason: 'auto' | 'manual'; focus?: string; collapsedScreenshots?: number; summaryMessage: Message; preservedImages?: ImageBlock[] }
@@ -464,7 +709,9 @@ export type AgentEvent =
   | { type: 'notice'; text: string; level?: 'info' | 'warn' | 'error' }
   | { type: 'error'; error: string; fatal?: boolean }
   | { type: 'turn_end'; stopReason: StopReason; aborted?: boolean }
-  | { type: 'session_cleared' };
+  | { type: 'session_cleared' }
+  | { type: 'task_update'; taskId: string; state: TaskState; title?: string; summary?: string }
+  | { type: 'task_event'; taskId: string; event: AgentEvent };
 
 // ───────────────────────────── Misc ─────────────────────────────
 

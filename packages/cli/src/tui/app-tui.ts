@@ -17,6 +17,7 @@ import {
   AgentLoop,
   NEKOCODER_VERSION,
   SessionStore,
+  TaskManager,
   collectGitInfo,
   fetchRemoteModels,
   findRemoteModel,
@@ -39,9 +40,11 @@ import type {
   PermissionResponse,
   RemoteModel,
   SessionSummary,
+  SwarmPlanInfo,
+  TaskInfo,
   TodoItem,
 } from '@nekocoder/core';
-import { type Theme, defaultTheme, truncateToWidth } from '../theme.ts';
+import { type Theme, defaultTheme, truncateToWidth, visibleWidth } from '../theme.ts';
 import {
   Block,
   AssistantBlock,
@@ -59,6 +62,11 @@ import { Picker, type PickerItem } from './picker.ts';
 import { ApprovalPrompt } from './approval.ts';
 import { type ParsedSlash, type SlashCommand, formatSlashUsage, helpLines, matchSlashCommands, parseSlash } from '../commands/slash.ts';
 import { Screen, type CursorPos } from './screen.ts';
+import { TaskPanelView } from './task-panel.ts';
+import { TaskLiveView } from './task-view.ts';
+import { ReviewView } from './review-view.ts';
+import { BoardView } from './board-view.ts';
+import { orderedTaskList, wrapPlain, type TaskView, type TaskViewHost } from './task-views.ts';
 import type { CliArgs } from '../args.ts';
 
 export const INPUT_HINT = '输入指令，/ 查看命令，Esc 中断当前生成，Shift+Tab 切换模式';
@@ -202,7 +210,7 @@ export interface AppTUIOptions {
   stdout?: NodeJS.WriteStream;
 }
 
-export class AppTUI {
+export class AppTUI implements TaskViewHost {
   readonly cwd: string;
   readonly baseConfig: NekoConfig;
   readonly args: CliArgs;
@@ -211,12 +219,18 @@ export class AppTUI {
   readonly stdout: NodeJS.WriteStream;
   readonly screen: Screen;
   loop!: AgentLoop;
+  tasks!: TaskManager;
 
   editor = new LineEditor();
   blocks: Block[] = [];
 
   private picker: PickerState | null = null;
   private approvals: PendingApproval[] = [];
+  private taskApprovals: { req: PermissionRequest; resolve: (resp: PermissionResponse) => void }[] = [];
+  private taskApprovalModal: { req: PermissionRequest; prompt: ApprovalPrompt; resolve: (resp: PermissionResponse) => void } | null = null;
+  private view: TaskView | null = null;
+  private confirmModal: { lines: string[]; hint: string; onYes: () => void; onNo?: () => void } | null = null;
+  private taskLastState = new Map<string, string>();
   private slashIndex = 0;
   private slashDismissedText: string | null = null;
   private phase: 'idle' | 'thinking' | 'generating' | 'tool' | 'compacting' = 'idle';
@@ -271,6 +285,7 @@ export class AppTUI {
         mode: this.args.plan ? 'plan' : undefined,
       });
       this.pushWelcome();
+      await this.tasks.recover();
       if (this.args.resume && !this.args.resumeId) this.startupResumePicker();
       this.spinnerTimer = setInterval(() => this.onTick(), 100);
       this.schedulePaint();
@@ -303,6 +318,38 @@ export class AppTUI {
       } catch {
         // ignore
       }
+    }
+    while (this.taskApprovals.length) {
+      const ta = this.taskApprovals.shift()!;
+      try {
+        ta.resolve({ decision: 'deny' });
+      } catch {
+        // ignore
+      }
+    }
+    if (this.taskApprovalModal) {
+      const m = this.taskApprovalModal;
+      this.taskApprovalModal = null;
+      try {
+        m.resolve({ decision: 'deny' });
+      } catch {
+        // ignore
+      }
+    }
+    this.confirmModal = null;
+    if (this.view) {
+      const v = this.view;
+      this.view = null;
+      try {
+        v.dispose?.();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      this.tasks?.dispose();
+    } catch {
+      // ignore
     }
     try {
       this.loop?.abort();
@@ -368,8 +415,257 @@ export class AppTUI {
     this.scrollOffset = 0;
     this.gitInfo = this.safeGit(loop.cwd);
     this.lastContext = loop.getContextInfo();
+    this.attachTasks(loop);
     if (resumed) this.rebuildFromHistory();
     this.invalidate();
+  }
+
+  /** Create (once) or re-bind the TaskManager to the active main loop/session. */
+  private attachTasks(loop: AgentLoop): void {
+    if (!this.tasks) {
+      this.tasks = new TaskManager({
+        config: loop.config,
+        configDir: loop.config.configDir,
+        mainCwd: this.cwd,
+        gateway: loop.gateway,
+        modelAlias: loop.modelAlias,
+        sessionId: loop.sessionId,
+        emit: (ev) => this.onTaskEvent(ev),
+        askTaskPermission: (req) => this.askTaskPermission(req),
+        writeMainSessionEvent: (name, data) => {
+          try {
+            this.loop.session.append({ type: 'event', ts: Date.now(), name, data });
+          } catch {
+            // ignore
+          }
+        },
+        onTaskUsage: (taskId, usage, costUsd) => {
+          try {
+            this.loop.recordChildUsage(usage, costUsd, taskId);
+          } catch {
+            // ignore
+          }
+        },
+        getMode: () => this.loop.mode,
+        confirmSwarmPlan: (plan) => this.confirmSwarmPlan(plan),
+        autoApproveAll: this.args.yolo ? true : undefined,
+      });
+    } else {
+      this.tasks.reattach({ gateway: loop.gateway, modelAlias: loop.modelAlias, sessionId: loop.sessionId });
+    }
+    loop.setTaskApi(this.tasks.mainToolApi());
+    loop.taskUpdatesProvider = () => this.tasks.takeUpdatesText();
+    loop.taskCostProvider = () => this.tasks.taskCostLines();
+    loop.tasksEnabled = true;
+  }
+
+  // ───────────────────────────── task view host ─────────────────────────────
+
+  get manager(): TaskManager {
+    return this.tasks;
+  }
+
+  notice(text: string, level: 'info' | 'warn' | 'error' = 'info'): void {
+    this.pushBlock(new NoticeBlock(text, level));
+  }
+
+  open(view: TaskView): void {
+    if (this.view?.dispose) {
+      try {
+        this.view.dispose();
+      } catch {
+        // ignore
+      }
+    }
+    this.view = view;
+    this.invalidate();
+    this.schedulePaint();
+  }
+
+  close(): void {
+    this.closeView();
+  }
+
+  confirm(lines: string | string[], onYes: () => void, onNo?: () => void, hint = 'y/Enter 确认 · n/Esc 取消'): void {
+    this.confirmModal = { lines: Array.isArray(lines) ? lines : [lines], hint, onYes, onNo };
+    this.invalidate();
+    this.schedulePaint();
+  }
+
+  openTask(id: string): void {
+    this.open(new TaskLiveView(this, id));
+  }
+
+  openReview(id: string): void {
+    void this.openReviewAsync(id);
+  }
+
+  private async openReviewAsync(id: string): Promise<void> {
+    try {
+      const view = await ReviewView.create(this, id);
+      if (!this.running) {
+        view.dispose();
+        return;
+      }
+      this.open(view);
+    } catch (e) {
+      this.notice(`无法打开审阅 ${id}: ${(e as Error)?.message ?? String(e)}`, 'error');
+    }
+  }
+
+  openPanel(): void {
+    this.open(new TaskPanelView(this));
+  }
+
+  openBoard(swarmId?: string): void {
+    this.open(new BoardView(this, swarmId));
+  }
+
+  private closeView(): void {
+    if (!this.view) return;
+    const v = this.view;
+    this.view = null;
+    try {
+      v.dispose?.();
+    } catch {
+      // ignore
+    }
+    this.invalidate();
+    this.schedulePaint();
+  }
+
+  private currentTaskInfo(): TaskInfo | null {
+    const id = this.view?.taskId();
+    if (!id) return null;
+    try {
+      return this.tasks.getInfo(id);
+    } catch {
+      return null;
+    }
+  }
+
+  private openTaskByIndex(idx: number): void {
+    const list = orderedTaskList(this.tasks);
+    const t = list[idx];
+    if (!t) {
+      this.notice(`没有第 ${idx + 1} 个任务。`, 'info');
+      return;
+    }
+    this.openTask(t.id);
+  }
+
+  private handleCtrlR(): void {
+    if (this.view?.kind === 'review') {
+      this.closeView();
+      return;
+    }
+    const cur = this.currentTaskInfo();
+    let target: string | undefined;
+    if (cur && (cur.state === 'review' || cur.state === 'conflicted')) target = cur.id;
+    if (!target) {
+      const earliest = orderedTaskList(this.tasks).find((t) => t.state === 'review' || t.state === 'conflicted');
+      target = earliest?.id;
+    }
+    if (!target) {
+      this.notice('没有待审阅的任务。', 'info');
+      return;
+    }
+    this.openReview(target);
+  }
+
+  private onTaskEvent(ev: AgentEvent): void {
+    if (ev.type === 'task_update') {
+      if (!ev.taskId.startsWith('swarm-')) {
+        const prev = this.taskLastState.get(ev.taskId);
+        const ended = ev.state === 'cancelled' || ev.state === 'failed' || ev.state === 'rejected' || ev.state === 'merged' || ev.state === 'interrupted';
+        if (ended) this.denyTaskApprovals(ev.taskId);
+        if (prev !== ev.state) {
+          this.taskLastState.set(ev.taskId, ev.state);
+          const summary = ev.summary ? ` — ${ev.summary}` : '';
+          const level: 'info' | 'warn' | 'error' = ev.state === 'failed' ? 'error' : ev.state === 'conflicted' || ev.state === 'blocked' ? 'warn' : 'info';
+          this.blocks.push(new NoticeBlock(`[任务 ${ev.taskId}] ${ev.state}${ev.title ? ` · ${ev.title}` : ''}${summary}`, level));
+        } else if (ev.summary && /mainline changed|^❓/.test(ev.summary)) {
+          this.blocks.push(new NoticeBlock(`[任务 ${ev.taskId}] ${ev.summary}`, 'warn'));
+        }
+      }
+    }
+    this.invalidate();
+    this.schedulePaint();
+  }
+
+  private askTaskPermission(req: PermissionRequest): Promise<PermissionResponse> {
+    return new Promise<PermissionResponse>((resolve) => {
+      this.taskApprovals.push({ req, resolve });
+      this.invalidate();
+      this.schedulePaint();
+    });
+  }
+
+  private resolveTaskApproval(resp: PermissionResponse): void {
+    const m = this.taskApprovalModal;
+    if (!m) return;
+    this.taskApprovalModal = null;
+    try {
+      m.resolve(resp);
+    } catch {
+      // ignore
+    }
+    this.invalidate();
+    this.schedulePaint();
+  }
+
+  private openNextTaskApproval(): void {
+    if (this.taskApprovalModal) return;
+    const next = this.taskApprovals.shift();
+    if (!next) {
+      this.notice('没有待审批的任务请求。', 'info');
+      return;
+    }
+    this.taskApprovalModal = { req: next.req, prompt: new ApprovalPrompt(next.req, { task: true }), resolve: next.resolve };
+    this.invalidate();
+    this.schedulePaint();
+  }
+
+  private denyTaskApprovals(taskId: string): void {
+    const keep: typeof this.taskApprovals = [];
+    for (const pa of this.taskApprovals) {
+      if (pa.req.taskId === taskId) {
+        try {
+          pa.resolve({ decision: 'deny' });
+        } catch {
+          // ignore
+        }
+      } else {
+        keep.push(pa);
+      }
+    }
+    this.taskApprovals = keep;
+    if (this.taskApprovalModal && this.taskApprovalModal.req.taskId === taskId) {
+      const m = this.taskApprovalModal;
+      this.taskApprovalModal = null;
+      try {
+        m.resolve({ decision: 'deny' });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private confirmSwarmPlan(plan: SwarmPlanInfo): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let text: string;
+      try {
+        text = this.tasks ? this.tasks.formatSwarmPlan(plan) : plan.goal;
+      } catch {
+        text = plan.goal;
+      }
+      this.confirm(
+        text.split('\n'),
+        () => resolve(true),
+        () => resolve(false),
+        '确认创建以上蜂群任务？ y/Enter 确认 · n/Esc 取消',
+      );
+    });
   }
 
   private pushWelcome(): void {
@@ -478,6 +774,7 @@ export class AppTUI {
       }
       case 'model_change': {
         this.blocks.push(new NoticeBlock(`模型已切换为 ${ev.model}`, 'info'));
+        this.tasks?.reattach({ modelAlias: ev.model });
         break;
       }
       case 'notice': {
@@ -507,6 +804,7 @@ export class AppTUI {
         this.currentCompaction = null;
         this.toolBlocks.clear();
         this.scrollOffset = 0;
+        this.tasks?.reattach({ sessionId: this.loop.sessionId });
         break;
       }
       default:
@@ -650,7 +948,7 @@ export class AppTUI {
     });
   }
 
-  private paint(): void {
+  paint(): void {
     if (!this.screen.active) return;
     const { cols, rows } = this.screen.size;
     const { lines, cursor } = this.renderFrame(cols, rows);
@@ -671,7 +969,12 @@ export class AppTUI {
       return;
     }
     const busy = this.busy || this.loop?.busy || !!this.activeApproval() || !!this.currentCompaction;
-    if (busy) this.schedulePaint();
+    const taskNeedsTick =
+      (this.view?.kind === 'task' && (this.tasks?.counts().running ?? 0) > 0) ||
+      this.taskApprovals.length > 0 ||
+      !!this.taskApprovalModal ||
+      (this.tasks?.pendingApprovals ?? 0) > 0;
+    if (busy || taskNeedsTick) this.schedulePaint();
   }
 
   private modelLabel(): string {
@@ -706,6 +1009,13 @@ export class AppTUI {
     const modeColor = loop.mode === 'plan' ? th.brightMagenta : loop.mode === 'auto-edit' ? th.brightYellow : th.brightCyan;
     const guiText = loop.guiEnabled ? th.brightGreen('[ON]') : th.gray('[OFF]');
     const git = this.gitInfo.branch ? ` (${this.gitInfo.branch}${this.gitInfo.dirty ? '*' : ''})` : '';
+    const counts = this.tasks ? this.tasks.counts() : null;
+    let tasksPart = '';
+    if (counts) {
+      const attention = counts.pendingApprovals > 0 || counts.pendingReviews > 0;
+      const badge = `Tasks ${counts.running}▶ ${counts.waiting}⏸ ${counts.done}✓`;
+      tasksPart = th.gray('  |  ') + (attention ? th.bold(th.brightYellow(badge)) : th.dim(badge));
+    }
     const line2 =
       th.dim('Mode: ') +
       th.bold(modeColor(`[${modeLabel}]`)) +
@@ -715,7 +1025,8 @@ export class AppTUI {
       th.gray('  |  ') +
       th.dim('Workspace: ') +
       th.white(loop.cwd) +
-      (git ? th.green(git) : '');
+      (git ? th.green(git) : '') +
+      tasksPart;
     void inner;
     return [line1, line2];
   }
@@ -750,26 +1061,57 @@ export class AppTUI {
     });
   }
 
+  private confirmOverlayLines(width: number, th: Theme): string[] {
+    const m = this.confirmModal!;
+    const lines: string[] = [];
+    lines.push(th.brightYellow('─'.repeat(width)));
+    for (const raw of m.lines) {
+      for (const l of wrapPlain(raw, Math.max(10, width - 2))) lines.push(` ${truncateToWidth(l, width - 1)}`);
+    }
+    lines.push(th.brightCyan(` ${m.hint}`));
+    lines.push(th.brightYellow('─'.repeat(width)));
+    return lines;
+  }
+
   private bodyView(width: number, bodyH: number): string[] {
     const th = this.theme;
-    const all = this.allBodyLines(width);
-    // One blank padding row above and below the transcript so content never touches the separators.
+    // One blank padding row above and below the content so it never touches the separators.
     const innerH = Math.max(1, bodyH - 2);
-    const maxScroll = Math.max(0, all.length - innerH);
-    if (this.scrollOffset > maxScroll) this.scrollOffset = maxScroll;
-    if (this.scrollOffset < 0) this.scrollOffset = 0;
-    const end = all.length - this.scrollOffset;
-    const start = Math.max(0, end - innerH);
-    const visible = all.slice(start, Math.min(all.length, start + innerH));
-    while (visible.length < innerH) visible.push('');
-    const padded = ['', ...visible, ''];
-    // overlay: picker or slash-completion popup at the bottom of the body region
+    let padded: string[];
+    if (this.view) {
+      let lines: string[];
+      try {
+        lines = this.view.render(width, innerH);
+      } catch (e) {
+        lines = [th.red(`视图渲染失败: ${(e as Error)?.message ?? String(e)}`)];
+      }
+      const visible = lines.slice(0, innerH);
+      while (visible.length < innerH) visible.push('');
+      padded = ['', ...visible, ''];
+    } else {
+      const all = this.allBodyLines(width);
+      const maxScroll = Math.max(0, all.length - innerH);
+      if (this.scrollOffset > maxScroll) this.scrollOffset = maxScroll;
+      if (this.scrollOffset < 0) this.scrollOffset = 0;
+      const end = all.length - this.scrollOffset;
+      const start = Math.max(0, end - innerH);
+      const visible = all.slice(start, Math.min(all.length, start + innerH));
+      while (visible.length < innerH) visible.push('');
+      padded = ['', ...visible, ''];
+    }
+    // overlay: task approval modal / confirm modal / main approval in a view / picker / slash popup
     let overlay: string[] | null = null;
-    if (this.picker) {
+    if (this.taskApprovalModal) {
+      overlay = this.taskApprovalModal.prompt.render(width, th, Math.max(6, bodyH - 8));
+    } else if (this.confirmModal) {
+      overlay = this.confirmOverlayLines(width, th);
+    } else if (this.activeApproval() && this.view) {
+      overlay = this.activeApproval()!.prompt.render(width, th, Math.max(6, bodyH - 8));
+    } else if (this.picker) {
       const pk = this.picker.picker;
       const chrome = 3 + (pk.footer ? 1 : 0); // title + filter + index line + footer
       overlay = pk.render(width, Math.max(1, bodyH - chrome), th);
-    } else if (!this.activeApproval()) {
+    } else if (!this.activeApproval() && !this.view) {
       const matches = this.slashMatches();
       if (matches.length > 0) overlay = this.slashPopupLines(width, matches);
     }
@@ -785,11 +1127,33 @@ export class AppTUI {
     const th = this.theme;
     const prompt = th.brightCyan(th.bold('> '));
     const promptW = 2;
+    if (this.taskApprovalModal) {
+      return { line: `${prompt}${th.dim('任务审批中… 按 y 本次 / t 本任务 / a 本会话 / n 拒绝 / e 意见，Esc 拒绝')}`, cursorCol: promptW };
+    }
+    if (this.confirmModal) {
+      return { line: `${prompt}${th.dim('确认？按 y / Enter 确认，n / Esc 取消')}`, cursorCol: promptW };
+    }
     if (this.picker) {
       return { line: `${prompt}${th.dim('在列表中选择…（输入可过滤，Esc 取消）')}`, cursorCol: promptW };
     }
     if (this.activeApproval()) {
       return { line: `${prompt}${th.dim('等待审批… 按 y / a / n / e 或 Esc 拒绝')}`, cursorCol: promptW };
+    }
+    if (this.view) {
+      const inp = this.view.input?.();
+      if (inp) {
+        const promptText = th.brightCyan(th.bold(inp.prompt));
+        const pw = Math.max(1, visibleWidth(inp.prompt));
+        const text = inp.editor.text;
+        if (!text) {
+          const hint = inp.placeholder ?? '';
+          return { line: `${promptText}${th.dim(truncateToWidth(hint, Math.max(0, inner - pw), ''))}`, cursorCol: pw };
+        }
+        const avail = Math.max(4, inner - pw - 1);
+        const disp = inp.editor.getDisplay(avail);
+        return { line: `${promptText}${disp.text}`, cursorCol: pw + disp.cursorCol };
+      }
+      return { line: `${prompt}${th.dim(truncateToWidth('当前在任务视图中 · Esc 返回主对话', Math.max(0, inner - promptW), ''))}`, cursorCol: promptW };
     }
     const text = this.editor.text;
     if (!text) {
@@ -827,10 +1191,22 @@ export class AppTUI {
       parts.push(th.brightCyan(`${frame} ${label}`) + (elapsed ? th.dim(` ${elapsed}`) : '') + th.dim(' · Esc 中断'));
     } else if (this.picker) {
       parts.push(th.dim('↑/↓ 选择 · Enter 确认 · Esc 取消 · 直接输入可过滤'));
+    } else if (this.view) {
+      parts.push(th.brightCyan(`视图: ${this.view.title()}`));
     } else {
       parts.push(th.dim(`会话 ${this.loop.sessionId} · ${this.loop.stats.requests} 次请求 · ${formatUsd(this.loop.stats.costUsd)}`));
     }
-    if (this.scrollOffset > 0) {
+    if (this.taskApprovals.length > 0 || this.taskApprovalModal) {
+      const req = this.taskApprovalModal?.req ?? this.taskApprovals[0]?.req;
+      if (req) {
+        const verb = req.toolName === 'run_shell' ? '想运行' : `请求 ${req.toolName}`;
+        const summary = req.summary.replace(/\s+/g, ' ').slice(0, 48);
+        const queued = this.taskApprovals.length + (this.taskApprovalModal ? 1 : 0);
+        const more = queued > 1 ? ` (+${queued - 1})` : '';
+        parts.push(th.brightYellow(`⏸ ${req.taskId ?? 'task'} ${verb} ${summary}${more} · Ctrl+Y 处理`));
+      }
+    }
+    if (this.scrollOffset > 0 && !this.view) {
       parts.push(th.yellow(`↕ 上滚 ${this.scrollOffset} 行 · PageDown/滚轮下滚回到底部`));
     }
     if (this.queue.length) parts.push(th.yellow(`↳ 已排队 ${this.queue.length} 条`));
@@ -855,7 +1231,11 @@ export class AppTUI {
     lines.push(truncateToWidth(input.line, inner, ''));
     lines.push(truncateToWidth(this.statusLine(inner), inner, ''));
     const inputRow = 4 + bodyH;
-    const cursor: CursorPos | null = this.activeApproval() || this.picker ? null : { row: inputRow, col: input.cursorCol };
+    const viewNoInput = !!this.view && !this.view.input?.();
+    const cursor: CursorPos | null =
+      this.activeApproval() || this.picker || this.confirmModal || this.taskApprovalModal || viewNoInput
+        ? null
+        : { row: inputRow, col: input.cursorCol };
     return { lines, cursor };
   }
 
@@ -924,7 +1304,58 @@ export class AppTUI {
       }
       return;
     }
-    // 2. picker overlay
+    // 2. task approval modal (Ctrl+Y, non-modal until opened)
+    if (this.taskApprovalModal) {
+      const m = this.taskApprovalModal;
+      if (key.name === 'ctrl+l') {
+        this.forceRepaint();
+        return;
+      }
+      if (key.name === 'ctrl+c') {
+        this.resolveTaskApproval({ decision: 'deny' });
+        return;
+      }
+      const resp = m.prompt.handleKey(key);
+      if (resp) this.resolveTaskApproval(resp);
+      else {
+        this.invalidate();
+        this.schedulePaint();
+      }
+      return;
+    }
+    // 3. confirm modal (y/Enter confirm · n/Esc cancel)
+    if (this.confirmModal) {
+      const m = this.confirmModal;
+      if (key.name === 'ctrl+l') {
+        this.forceRepaint();
+        return;
+      }
+      const ch = key.name === 'char' && key.ch ? key.ch.toLowerCase() : '';
+      if (key.name === 'escape' || key.name === 'ctrl+c' || ch === 'n') {
+        this.confirmModal = null;
+        try {
+          m.onNo?.();
+        } catch {
+          // ignore
+        }
+        this.invalidate();
+        this.schedulePaint();
+        return;
+      }
+      if (key.name === 'enter' || ch === 'y') {
+        this.confirmModal = null;
+        try {
+          m.onYes();
+        } catch {
+          // ignore
+        }
+        this.invalidate();
+        this.schedulePaint();
+        return;
+      }
+      return;
+    }
+    // 4. picker overlay
     if (this.picker) {
       const pk = this.picker;
       if (key.name === 'ctrl+l') {
@@ -951,7 +1382,12 @@ export class AppTUI {
       this.schedulePaint();
       return;
     }
-    // 3. global bindings
+    // 5. active task view captures everything else
+    if (this.view) {
+      this.handleViewKey(key);
+      return;
+    }
+    // 6. global bindings (main transcript)
     if (key.name === 'wheelup' || key.name === 'shift+up' || key.name === 'ctrl+up' || key.name === 'alt+up') {
       this.scrollTranscript(key.name === 'shift+up' ? 1 : 3);
       return;
@@ -965,29 +1401,11 @@ export class AppTUI {
       return;
     }
     if (key.name === 'ctrl+c') {
-      if (this.editor.text) {
-        this.editor.clear();
-        this.ctrlCArmedAt = 0;
-      } else if (this.isBusy()) {
-        this.loop.abort();
-      } else {
-        const now = Date.now();
-        if (now - this.ctrlCArmedAt <= 1200) {
-          this.ctrlCArmedAt = 0;
-          this.quit(0);
-          return;
-        }
-        this.ctrlCArmedAt = now;
-      }
-      this.invalidate();
-      this.schedulePaint();
+      this.handleMainCtrlC();
       return;
     }
     if (key.name === 'ctrl+d') {
-      if (!this.editor.text && !this.isBusy()) {
-        this.quit(0);
-        return;
-      }
+      this.handleCtrlD();
       return;
     }
     if (key.name === 'pageup' || key.name === 'pagedown') {
@@ -998,7 +1416,28 @@ export class AppTUI {
       else this.scrollTranscript(-step);
       return;
     }
-    // 4. slash completion popup
+    // task shortcuts
+    if (key.name === 'ctrl+t') {
+      this.openPanel();
+      return;
+    }
+    if (key.name === 'ctrl+r') {
+      this.handleCtrlR();
+      return;
+    }
+    if (key.name === 'ctrl+b') {
+      this.openBoard();
+      return;
+    }
+    if (key.name === 'ctrl+y') {
+      this.openNextTaskApproval();
+      return;
+    }
+    if (key.name === 'alt' && key.ch && /^[1-9]$/.test(key.ch)) {
+      this.openTaskByIndex(Number(key.ch) - 1);
+      return;
+    }
+    // 7. slash completion popup
     const matches = this.slashMatches();
     if (matches.length > 0) {
       const idx = Math.max(0, Math.min(this.slashIndex, matches.length - 1));
@@ -1041,7 +1480,7 @@ export class AppTUI {
         return;
       }
     }
-    // 5. editor / mode / abort
+    // 8. editor / mode / abort
     if (key.name === 'shift+tab') {
       this.cycleMode();
       return;
@@ -1064,6 +1503,132 @@ export class AppTUI {
       this.invalidate();
       this.schedulePaint();
     }
+  }
+
+  private handleViewKey(key: KeyEvent): void {
+    const view = this.view;
+    if (!view) return;
+    if (key.name === 'ctrl+l') {
+      this.forceRepaint();
+      return;
+    }
+    if (key.name === 'wheelup' || key.name === 'shift+up' || key.name === 'ctrl+up' || key.name === 'alt+up') {
+      view.scroll?.(key.name === 'shift+up' ? 1 : 3);
+      return;
+    }
+    if (key.name === 'wheeldown' || key.name === 'shift+down' || key.name === 'ctrl+down' || key.name === 'alt+down') {
+      view.scroll?.(key.name === 'shift+down' ? -1 : -3);
+      return;
+    }
+    if (key.name === 'pageup' || key.name === 'pagedown') {
+      const { rows } = this.screen.size;
+      const bodyH = Math.max(3, Math.max(12, rows) - 6);
+      const step = Math.max(1, bodyH - 3);
+      view.scroll?.(key.name === 'pageup' ? step : -step);
+      return;
+    }
+    if (key.name === 'ctrl+t') {
+      if (view.kind === 'tasks') this.closeView();
+      else this.openPanel();
+      return;
+    }
+    if (key.name === 'ctrl+r') {
+      this.handleCtrlR();
+      return;
+    }
+    if (key.name === 'ctrl+b') {
+      if (view.kind === 'board') this.closeView();
+      else this.openBoard(this.currentTaskInfo()?.swarmId);
+      return;
+    }
+    if (key.name === 'ctrl+y') {
+      this.openNextTaskApproval();
+      return;
+    }
+    if (key.name === 'ctrl+x') {
+      const id = view.taskId();
+      if (id) this.confirmCancelTask(id);
+      return;
+    }
+    if (key.name === 'alt' && key.ch && /^[1-9]$/.test(key.ch)) {
+      this.openTaskByIndex(Number(key.ch) - 1);
+      return;
+    }
+    if (key.name === 'ctrl+c') {
+      if (view.clearInput?.()) return;
+      this.handleMainCtrlC();
+      return;
+    }
+    if (key.name === 'ctrl+d') {
+      this.handleCtrlD();
+      return;
+    }
+    view.handleKey(key, this);
+  }
+
+  private handleMainCtrlC(): void {
+    if (this.editor.text) {
+      this.editor.clear();
+      this.ctrlCArmedAt = 0;
+    } else if (this.isBusy()) {
+      this.loop.abort();
+    } else {
+      const now = Date.now();
+      if (now - this.ctrlCArmedAt <= 1200) {
+        this.ctrlCArmedAt = 0;
+        this.quit(0);
+        return;
+      }
+      this.ctrlCArmedAt = now;
+    }
+    this.invalidate();
+    this.schedulePaint();
+  }
+
+  private handleCtrlD(): void {
+    if (this.editor.text) return;
+    const viewEditor = this.view?.input?.()?.editor;
+    if (viewEditor?.text) return;
+    if (this.isBusy()) return;
+    const running = this.tasks ? this.tasks.counts().running : 0;
+    if (running > 0) {
+      this.confirm(
+        `有 ${running} 个任务在运行，退出会中断它们，下次启动可以续跑。`,
+        () => this.quit(0),
+        undefined,
+        'y/Enter 确认退出 · n/Esc 取消',
+      );
+      return;
+    }
+    this.quit(0);
+  }
+
+  private confirmCancelTask(id: string): void {
+    let info: TaskInfo | null = null;
+    try {
+      info = this.tasks.getInfo(id);
+    } catch {
+      info = null;
+    }
+    if (!info) {
+      this.notice(`任务 ${id} 不存在。`, 'warn');
+      return;
+    }
+    if (info.state === 'merged' || info.state === 'rejected' || info.state === 'cancelled' || info.state === 'failed') {
+      this.notice(`任务 ${id} 已结束（${info.state}）。`, 'info');
+      return;
+    }
+    if (info.state === 'review' || info.state === 'conflicted') {
+      this.notice(`任务 ${id} 正在等待审阅，请用 /reject ${id} 或在审阅界面里放弃。`, 'info');
+      return;
+    }
+    this.confirm(`取消任务 ${id}「${info.title}」？任务会立即中断。`, () => {
+      void this.tasks
+        .cancelTask(id)
+        .then((msg) => this.notice(msg, 'info'))
+        .catch((e) => this.notice(`取消失败: ${(e as Error)?.message ?? String(e)}`, 'error'))
+        .finally(() => this.paint());
+    });
   }
 
   /** Scroll the transcript; positive = older lines (up), negative = back toward the live tail. */
@@ -1230,6 +1795,109 @@ export class AppTUI {
           this.pushBlock(new RawBlock(lines.map((l) => th.dim(l))));
           break;
         }
+        case 'tasks': {
+          this.openPanel();
+          break;
+        }
+        case 'board': {
+          this.openBoard();
+          break;
+        }
+        case 'review': {
+          this.openReviewFromSlash(parsed.args[0]);
+          break;
+        }
+        case 'merge': {
+          const id = parsed.args[0];
+          if (!id) {
+            this.pushBlock(new NoticeBlock('用法: /merge <id>', 'info'));
+            break;
+          }
+          const res = await this.tasks.mergeTask(id);
+          if (res.ok) {
+            this.pushBlock(
+              new NoticeBlock(`已合并任务 ${id}${res.files && res.files.length ? `（${res.files.length} 个文件: ${res.files.join(', ')}）` : ''}`, 'info'),
+            );
+          } else if (res.conflicted) {
+            this.pushBlock(
+              new NoticeBlock(
+                `任务 ${id} 合并冲突（主工作区未改动）：${(res.conflictFiles ?? []).join(', ') || res.error || ''}。用 /review ${id} 查看冲突选项。`,
+                'error',
+              ),
+            );
+          } else {
+            this.pushBlock(new NoticeBlock(`合并失败: ${res.error ?? res.state}`, 'error'));
+          }
+          break;
+        }
+        case 'reject': {
+          const id = parsed.args[0];
+          if (!id) {
+            this.pushBlock(new NoticeBlock('用法: /reject <id>', 'info'));
+            break;
+          }
+          const msg = await this.tasks.rejectTask(id);
+          this.pushBlock(new NoticeBlock(msg, 'info'));
+          break;
+        }
+        case 'task': {
+          const sub = parsed.args[0];
+          if (!sub) {
+            this.pushBlock(
+              new NoticeBlock('用法: /task <id> | /task new <标题> | /task cancel <id> | /task retry <id> | /task clean', 'info'),
+            );
+            break;
+          }
+          if (sub === 'new') {
+            const title = parsed.argText.replace(/^new\s*/i, '').trim();
+            if (!title) {
+              this.pushBlock(new NoticeBlock('用法: /task new <标题>', 'info'));
+              break;
+            }
+            const info = await this.tasks.createTask({ title, brief: { goal: title }, mode: 'edit' });
+            this.pushBlock(new NoticeBlock(`已创建任务 ${info.id} · ${info.title}（目标是标题；可在实时视图中发消息补充要求）`, 'info'));
+            this.openTask(info.id);
+            break;
+          }
+          if (sub === 'cancel') {
+            const id = parsed.args[1];
+            if (!id) {
+              this.pushBlock(new NoticeBlock('用法: /task cancel <id>', 'info'));
+              break;
+            }
+            const msg = await this.tasks.cancelTask(id);
+            this.pushBlock(new NoticeBlock(msg, 'info'));
+            break;
+          }
+          if (sub === 'retry') {
+            const id = parsed.args[1];
+            if (!id) {
+              this.pushBlock(new NoticeBlock('用法: /task retry <id>', 'info'));
+              break;
+            }
+            const info = await this.tasks.retryTask(id);
+            this.pushBlock(new NoticeBlock(`已用同一份 brief 重建任务 ${info.id}（原任务 ${id}）`, 'info'));
+            this.openTask(info.id);
+            break;
+          }
+          if (sub === 'clean') {
+            const msg = await this.tasks.clean();
+            this.pushBlock(new NoticeBlock(msg, 'info'));
+            break;
+          }
+          this.tasks.getInfo(sub);
+          this.openTask(sub);
+          break;
+        }
+        case 'swarm': {
+          const goal = parsed.argText.trim();
+          if (!goal) {
+            this.pushBlock(new NoticeBlock('用法: /swarm <目标>', 'info'));
+            break;
+          }
+          void this.runTurn(`请调用 swarm_plan 工具，为以下目标制定多角色蜂群计划（先出计划，用户确认后才会创建任务）：\n${goal}`);
+          break;
+        }
         case 'clear': {
           if (this.loop.busy || this.busy) {
             this.pushBlock(new NoticeBlock('请先按 Esc 中断当前生成，再清空会话。', 'warn'));
@@ -1252,6 +1920,30 @@ export class AppTUI {
     }
     this.invalidate();
     this.schedulePaint();
+  }
+
+  private openReviewFromSlash(id?: string): void {
+    if (id) {
+      try {
+        this.tasks.getInfo(id);
+      } catch {
+        this.pushBlock(new NoticeBlock(`未知任务 ${id}`, 'warn'));
+        return;
+      }
+      this.openReview(id);
+      return;
+    }
+    const cur = this.currentTaskInfo();
+    if (cur && (cur.state === 'review' || cur.state === 'conflicted')) {
+      this.openReview(cur.id);
+      return;
+    }
+    const target = orderedTaskList(this.tasks).find((t) => t.state === 'review' || t.state === 'conflicted');
+    if (!target) {
+      this.pushBlock(new NoticeBlock('没有待审阅的任务。', 'info'));
+      return;
+    }
+    this.openReview(target.id);
   }
 
   private openPicker(opts: { title: string; items: PickerItem<string>[]; footer?: string; onSelect: (value: string) => void; onCancel?: () => void }): void {

@@ -61,6 +61,16 @@ export type { GuiDriverClientOptions, DriverNotificationHandler } from './gui/dr
 export { McpManager, MCP_PROTOCOL_VERSION } from './mcp/client.ts';
 export type { McpToolInfo } from './mcp/client.ts';
 
+// tasks
+export * from './tasks/git.ts';
+export * from './tasks/patch.ts';
+export * from './tasks/store.ts';
+export * from './tasks/workspace.ts';
+export * from './tasks/brief.ts';
+export * from './tasks/manager.ts';
+export { createTaskTools, taskToolNames } from './tools/tasks.ts';
+export { hasGitRedirectArgs, commandReferencesDir } from './security/permissions.ts';
+
 // loop
 export { AgentLoop, messageTokens } from './loop/agent-loop.ts';
 export type { AgentLoopOptions } from './loop/agent-loop.ts';

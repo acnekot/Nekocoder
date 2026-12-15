@@ -7,25 +7,32 @@ import { renderDiffLines } from '../render/diff.ts';
 import type { KeyEvent } from './keys.ts';
 import { LineEditor } from './line-editor.ts';
 
-export function approvalChoices(toolName: string): string {
-  if (toolName === 'edit_file' || toolName === 'write_file') return '[y] 允许本次  [a] 本会话自动允许编辑  [n] 拒绝  [e] 附带修改意见';
-  if (toolName === 'run_shell') return '[y] 允许本次  [a] 本会话允许此类命令  [n] 拒绝  [e] 附带修改意见';
-  return '[y] 允许本次  [a] 本会话允许  [n] 拒绝  [e] 附带修改意见';
+export function approvalChoices(toolName: string, opts: { task?: boolean } = {}): string {
+  let base: string;
+  if (toolName === 'edit_file' || toolName === 'write_file') base = '[y] 允许本次  [a] 本会话自动允许编辑  [n] 拒绝  [e] 附带修改意见';
+  else if (toolName === 'run_shell') base = '[y] 允许本次  [a] 本会话允许此类命令  [n] 拒绝  [e] 附带修改意见';
+  else base = '[y] 允许本次  [a] 本会话允许  [n] 拒绝  [e] 附带修改意见';
+  if (opts.task) base = base.replace('[a]', '[t] 本任务内允许  [a]');
+  return base;
 }
 
 export function approvalTitle(req: PermissionRequest): string {
-  if (req.toolName === 'edit_file' || req.toolName === 'write_file') return `✎ 提议修改 ${req.summary.replace(/^edit /, '').replace(/^write /, '写入 ')}`;
-  if (req.toolName === 'run_shell') return `⚡ 运行命令 ${req.summary}`;
-  return `⚙ ${req.toolName} ${req.summary}`;
+  const prefix = req.taskId ? `[任务 ${req.taskId}${req.taskTitle ? ` · ${req.taskTitle}` : ''}] ` : '';
+  if (req.toolName === 'edit_file' || req.toolName === 'write_file') return `${prefix}✎ 提议修改 ${req.summary.replace(/^edit /, '').replace(/^write /, '写入 ')}`;
+  if (req.toolName === 'run_shell') return `${prefix}⚡ 运行命令 ${req.summary}`;
+  return `${prefix}⚙ ${req.toolName} ${req.summary}`;
 }
 
 export class ApprovalPrompt {
   readonly request: PermissionRequest;
+  /** true for delegated-task approvals: adds the [t] allow-for-this-task choice */
+  readonly allowTask: boolean;
   mode: 'choice' | 'feedback' = 'choice';
   feedback = new LineEditor();
 
-  constructor(request: PermissionRequest) {
+  constructor(request: PermissionRequest, opts: { task?: boolean } = {}) {
     this.request = request;
+    this.allowTask = opts.task ?? Boolean(request.taskId);
   }
 
   get isFeedbackMode(): boolean {
@@ -58,6 +65,7 @@ export class ApprovalPrompt {
     if (key.name === 'char' && key.ch) {
       const c = key.ch.trim().toLowerCase();
       if (c === 'y') return { decision: 'allow_once' };
+      if (c === 't' && this.allowTask) return { decision: 'allow_task' };
       if (c === 'a' || c === 's') return { decision: 'allow_session' };
       if (c === 'n') return { decision: 'deny' };
       if (c === 'e') {
@@ -99,7 +107,7 @@ export class ApprovalPrompt {
       lines.push(truncateToWidth(`  ${th.brightCyan('修改意见 ›')} ${before}${th.inverse(at)}${after}`, w));
       lines.push(th.dim(truncateToWidth('  Enter 提交反馈给模型 · Esc 返回选项 · 模型会按你的意见调整后再试', w)));
     } else {
-      lines.push(truncateToWidth(`  ${th.brightCyan(approvalChoices(req.toolName))}  ${th.dim('(Esc 拒绝)')}`, w));
+      lines.push(truncateToWidth(`  ${th.brightCyan(approvalChoices(req.toolName, { task: this.allowTask }))}  ${th.dim('(Esc 拒绝)')}`, w));
     }
     return lines;
   }

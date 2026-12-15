@@ -7,6 +7,7 @@ import { NEKOCODER_VERSION, ensureConfigDir, loadConfig } from '@nekocoder/core'
 import { parseArgs, helpText } from './args.ts';
 import { defaultTheme, plainTheme } from './theme.ts';
 import { runHeadless } from './headless.ts';
+import { runTaskCommand, taskHelpText } from './task-cmd.ts';
 import { AppTUI } from './tui/app-tui.ts';
 
 export interface MainIO {
@@ -27,6 +28,23 @@ export async function main(argv: string[], io: MainIO = {}): Promise<number> {
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
   const stdin = io.stdin ?? process.stdin;
+
+  // `nekocoder task <subcommand>` works offline against the persisted task store.
+  if (argv[0] === 'task') {
+    if (argv.length === 1 || argv[1] === 'help' || argv[1] === '--help' || argv[1] === '-h') {
+      stdout.write(`${taskHelpText()}\n`);
+      return 0;
+    }
+    try {
+      ensureConfigDir();
+      const config = loadConfig();
+      return await runTaskCommand(argv.slice(1), { cwd: process.cwd(), config, stdout, stderr });
+    } catch (e) {
+      stderr.write(`错误: ${(e as Error)?.message ?? String(e)}\n`);
+      return 1;
+    }
+  }
+
   const args = parseArgs(argv);
 
   if (args.help) {

@@ -83,6 +83,7 @@ export function createStats(now: number = Date.now()): SessionStats {
     lastCacheHitRate: 0,
     startedAt: now,
     updatedAt: now,
+    tasks: { usage: emptyUsage(), costUsd: 0 },
   };
 }
 
@@ -128,6 +129,16 @@ export function formatCostSummary(summary: CostSummary): string[] {
     for (const [m, v] of models) {
       lines.push(
         `    ${m}: ${v.requests} req · in ${fmtInt(v.inputTokens)} · out ${fmtInt(v.outputTokens)} · cache read ${fmtInt(v.cacheReadTokens)} · cache write ${fmtInt(v.cacheWriteTokens)} · ${formatUsd(v.costUsd)}`,
+      );
+    }
+  }
+  if (summary.tasks) {
+    const t = summary.tasks;
+    lines.push(`  Delegated tasks: ${formatUsd(t.costUsd)} · in ${fmtInt(t.usage.inputTokens)} · out ${fmtInt(t.usage.outputTokens)} · cache read ${fmtInt(t.usage.cacheReadTokens)} (hit ${(cacheHitRate(t.usage) * 100).toFixed(1)}%)`);
+    if (t.items.length) lines.push('  By task:');
+    for (const item of t.items) {
+      lines.push(
+        `    ${item.id} ${item.title ? `"${item.title.slice(0, 40)}" ` : ''}· in ${fmtInt(item.usage.inputTokens)} · out ${fmtInt(item.usage.outputTokens)} · cache hit ${(item.cacheHitRate * 100).toFixed(1)}% · ${formatUsd(item.costUsd)}`,
       );
     }
   }

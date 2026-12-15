@@ -30,6 +30,8 @@ import type {
   SubagentRequest,
   SubagentResult,
   SystemSection,
+  TaskCostLine,
+  TaskToolApi,
   TextBlock,
   TodoItem,
   ToolContext,
@@ -41,6 +43,7 @@ import type {
   ToolUseBlock,
   Usage,
 } from '../types.ts';
+import { taskToolNames } from '../tools/tasks.ts';
 import { applyProjectSettings, loadConfig } from '../config.ts';
 import { LLMGateway } from '../llm/gateway.ts';
 import { SessionStore, type LoadedSession } from '../session/store.ts';
@@ -88,6 +91,29 @@ export interface AgentLoopOptions {
   roleLabel?: string;
   /** internal: restrict tools to L0 read-only */
   readonlyChild?: boolean;
+  /** internal: parent session id for child sessions (sub-agents / task children) */
+  parentSessionId?: string;
+  /** delegated task child: task id + title (disables computer use, binds task tools to this task) */
+  taskId?: string;
+  taskTitle?: string;
+  /** internal: true for delegated task child agents */
+  taskChild?: boolean;
+  /** hard-confine edits to this directory (task worktree) */
+  confineToCwd?: string;
+  /** main workspace path (task child shell commands must not reference it and stay un-approved) */
+  mainWorkspace?: string;
+  /** linked directories inside the worktree that are read-only */
+  readonlyPaths?: string[];
+  /** per-task max turns override */
+  maxTurns?: number;
+  /** task system API exposed as tool context (main agent) */
+  taskApi?: TaskToolApi;
+  /** provider of <task_updates> text injected at the start of a main-agent turn */
+  taskUpdatesProvider?: () => string | null;
+  /** provider of per-task cost lines for /cost */
+  taskCostProvider?: () => TaskCostLine[];
+  /** main agent task tools enabled (false in headless without --tasks) */
+  tasksEnabled?: boolean;
 }
 
 function textOf(message: Message): string {
@@ -153,7 +179,18 @@ export class AgentLoop {
   private cachedDisplayInfo: string | undefined;
   private readonly depth: number;
   private readonly readonlyChild: boolean;
+  private readonly taskChild: boolean;
+  private readonly maxTurnLimit: number;
   private finishedStopReason: StopReason = 'end_turn';
+  private finishRequested = false;
+  /** task API exposed to tools (main agent) */
+  taskApi?: TaskToolApi;
+  /** provider of <task_updates> text injected at the start of a main-agent turn */
+  taskUpdatesProvider?: (() => string | null) | null;
+  /** provider of per-task cost lines for /cost */
+  taskCostProvider?: (() => TaskCostLine[]) | null;
+  /** main agent task tools enabled */
+  tasksEnabled: boolean;
 
   constructor(opts: AgentLoopOptions) {
     this.opts = opts;
@@ -161,12 +198,26 @@ export class AgentLoop {
     this.cwd = path.resolve(opts.cwd);
     this.depth = opts.depth ?? 0;
     this.readonlyChild = Boolean(opts.readonlyChild);
-    this.session = opts.session ?? SessionStore.create({ configDir: this.config.configDir, cwd: this.cwd, model: opts.modelAlias ?? this.config.defaultModel });
+    this.taskChild = Boolean(opts.taskChild || opts.taskId);
+    this.taskApi = opts.taskApi;
+    this.taskUpdatesProvider = opts.taskUpdatesProvider ?? null;
+    this.taskCostProvider = opts.taskCostProvider ?? null;
+    this.tasksEnabled = opts.tasksEnabled ?? true;
+    this.maxTurnLimit = Math.max(1, Math.floor(opts.maxTurns ?? this.config.maxTurns));
+    this.session =
+      opts.session ??
+      SessionStore.create({
+        configDir: this.config.configDir,
+        cwd: this.cwd,
+        model: opts.modelAlias ?? this.config.defaultModel,
+        ...(opts.parentSessionId ? { parentSessionId: opts.parentSessionId } : {}),
+        ...(opts.taskId ? { taskId: opts.taskId } : {}),
+      });
     const resume = opts.resume;
     this.modelAlias = opts.modelAlias ?? resume?.model ?? this.config.defaultModel;
     this.mode = opts.mode ?? resume?.mode ?? this.config.permissions.mode ?? 'normal';
-    this.guiEnabled = opts.guiEnabled ?? resume?.guiEnabled ?? this.config.gui.enabled ?? false;
-    this.stats = resume?.stats ? { ...resume.stats } : createStats();
+    this.guiEnabled = this.taskChild ? false : (opts.guiEnabled ?? resume?.guiEnabled ?? this.config.gui.enabled ?? false);
+    this.stats = resume?.stats ? { ...resume.stats, tasks: resume.stats.tasks ?? { usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, costUsd: 0 } } : createStats();
     this.todo = resume?.todos ? resume.todos.map((t) => ({ ...t })) : [];
     this.gateway = opts.gateway ?? new LLMGateway({ config: this.config });
     this.registry = new ToolRegistry(createDefaultTools());
@@ -174,6 +225,9 @@ export class AgentLoop {
       mode: this.mode,
       autoApproveEdits: this.config.permissions.autoApproveEdits,
       shellWhitelist: this.config.permissions.shellWhitelist,
+      ...(opts.confineToCwd ? { confineToCwd: opts.confineToCwd } : {}),
+      ...(opts.mainWorkspace ? { mainWorkspace: opts.mainWorkspace } : {}),
+      ...(opts.readonlyPaths && opts.readonlyPaths.length ? { readonlyPaths: opts.readonlyPaths } : {}),
     });
     this.context = new ContextManager(this.config.context);
   }
@@ -216,6 +270,37 @@ export class AgentLoop {
     return this.opts.roleLabel;
   }
 
+  /** Attach / replace the task API exposed to task tools (used when the host binds a TaskManager). */
+  setTaskApi(api: TaskToolApi | undefined): void {
+    this.taskApi = api;
+  }
+
+  /**
+   * Record usage spent by a delegated task or sub-agent on behalf of this
+   * session. It is tracked separately from the main counters (stats.tasks) and
+   * persisted as a `child_usage` event so it survives resume.
+   */
+  recordChildUsage(usage: Usage, costUsd: number, taskId?: string): void {
+    const prev = this.stats.tasks ?? { usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, costUsd: 0 };
+    this.stats = {
+      ...this.stats,
+      tasks: {
+        usage: {
+          inputTokens: prev.usage.inputTokens + (usage.inputTokens ?? 0),
+          outputTokens: prev.usage.outputTokens + (usage.outputTokens ?? 0),
+          cacheReadTokens: prev.usage.cacheReadTokens + (usage.cacheReadTokens ?? 0),
+          cacheWriteTokens: prev.usage.cacheWriteTokens + (usage.cacheWriteTokens ?? 0),
+        },
+        costUsd: prev.costUsd + (costUsd ?? 0),
+      },
+    };
+    try {
+      this.session.append({ type: 'event', ts: Date.now(), name: 'child_usage', data: { usage, costUsd, ...(taskId ? { taskId } : {}) } });
+    } catch {
+      // persistence is best-effort
+    }
+  }
+
   get stopReason(): StopReason {
     return this.finishedStopReason;
   }
@@ -239,9 +324,13 @@ export class AgentLoop {
     if (this.guiEnabled) this.ensureDriver();
     if (this.guiEnabled && this.driver) await this.refreshDisplayInfo(false);
 
-    // MCP servers from project/global settings
-    const servers = this.config.mcpServers ?? {};
-    if (Object.keys(servers).length > 0 && this.depth === 0) {
+    // MCP servers from project/global settings. Task children only get the configured allowlist.
+    let servers = this.config.mcpServers ?? {};
+    if (this.taskChild) {
+      const allow = new Set(this.config.tasks?.mcpAllowlist ?? []);
+      servers = Object.fromEntries(Object.entries(servers).filter(([name]) => allow.has(name)));
+    }
+    if (Object.keys(servers).length > 0 && (this.depth === 0 || (this.taskChild && this.config.tasks?.mcpAllowlist?.length))) {
       this.mcp = new McpManager();
       await this.mcp.connect(servers);
       this.mcpDefs = this.mcp.toolDefinitions();
@@ -347,8 +436,39 @@ export class AgentLoop {
 
   private getToolsForRequest(): { defs: ToolDefinition[]; schemas: ToolSchema[] } {
     let defs = this.registry.list({ guiEnabled: this.guiEnabled, extraTools: this.mcpDefs });
-    if (this.depth > 0) defs = defs.filter((d) => d.name !== 'spawn_subagent');
-    if (this.readonlyChild) defs = defs.filter((d) => d.permission === 'L0' && !d.requiresGui);
+    const taskNames = new Set(taskToolNames());
+    if (this.taskChild) {
+      // Task children: all coding tools + task_report / task_ask (+ swarm messaging).
+      // No task_create (no nested task spawning), no task_* management, no computer_*.
+      const allowed = new Set([
+        'read_file',
+        'glob',
+        'grep',
+        'edit_file',
+        'write_file',
+        'run_shell',
+        'spawn_subagent',
+        'todo_write',
+        'load_skill',
+        'task_report',
+        'task_ask',
+        'board_post',
+        'board_read',
+        'send_message',
+      ]);
+      defs = defs.filter((d) => allowed.has(d.name));
+    } else {
+      // Main agent: management tools only; report/ask belong to children.
+      defs = defs.filter((d) => d.name !== 'task_report' && d.name !== 'task_ask');
+      if (!this.tasksEnabled) defs = defs.filter((d) => !taskNames.has(d.name));
+    }
+    if (this.depth > 0 && !this.taskChild) defs = defs.filter((d) => d.name !== 'spawn_subagent');
+    if (this.readonlyChild) {
+      const childTaskTools = new Set(['task_report', 'task_ask', 'board_post', 'board_read', 'send_message']);
+      defs = defs.filter(
+        (d) => d.permission === 'L0' && !d.requiresGui && (d.category !== 'task' || (this.taskChild && childTaskTools.has(d.name))),
+      );
+    }
     return { defs, schemas: defs.map(toolToSchema) };
   }
 
@@ -397,6 +517,9 @@ export class AgentLoop {
       emit: (e) => this.emit(e),
       spawnSubagent: (req) => this.runSubagent(req, signal),
       callMcpTool: this.mcp ? (fullName, input) => this.mcp!.callTool(fullName, input) : undefined,
+      ...(this.taskApi ? { tasks: this.taskApi } : {}),
+      ...(this.opts.taskId ? { taskId: this.opts.taskId } : {}),
+      ...(this.opts.confineToCwd ? { confineToCwd: this.opts.confineToCwd } : {}),
     };
   }
 
@@ -412,6 +535,11 @@ export class AgentLoop {
     if (this.driver && this.driver.isRunning()) {
       this.driver.request('stop', {}, 3000).catch(() => undefined);
     }
+  }
+
+  /** Ask the loop to stop cleanly after the current tool batch (used by task_report). */
+  requestFinish(): void {
+    this.finishRequested = true;
   }
 
   setMode(mode: Mode): void {
@@ -506,7 +634,20 @@ export class AgentLoop {
       cacheReadTokens: this.stats.cacheReadTokens,
       cacheWriteTokens: this.stats.cacheWriteTokens,
     };
-    return { stats: { ...this.stats }, cacheHitRate: cacheHitRate(agg), byModel, pricingKnown };
+    const taskStats = this.stats.tasks ?? { usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, costUsd: 0 };
+    let items: TaskCostLine[] = [];
+    try {
+      items = this.taskCostProvider ? this.taskCostProvider() : [];
+    } catch {
+      items = [];
+    }
+    return {
+      stats: { ...this.stats },
+      cacheHitRate: cacheHitRate(agg),
+      byModel,
+      pricingKnown,
+      tasks: { usage: taskStats.usage, costUsd: taskStats.costUsd, items },
+    };
   }
 
   async compact(focus?: string): Promise<CompactOutput | null> {
@@ -556,14 +697,28 @@ export class AgentLoop {
     let finalStop: StopReason = 'end_turn';
     let aborted = false;
     const child = this.depth > 0;
+    this.finishRequested = false;
     try {
       // L6 environment snapshot (first turn or state change)
       this.pushEnvIfChanged(false);
       // user message
       this.pushHistory({ role: 'user', content: [{ type: 'text', text: userText }], meta: { kind: 'user' } });
+      // Task completion updates since the previous main-agent turn (appended near the tail,
+      // after the cache breakpoint). Never auto-wakes the agent on its own.
+      if (!child && this.taskUpdatesProvider) {
+        let upd: string | null = null;
+        try {
+          upd = this.taskUpdatesProvider();
+        } catch {
+          upd = null;
+        }
+        if (upd && upd.trim()) {
+          this.pushHistory({ role: 'user', content: [{ type: 'text', text: upd }], meta: { kind: 'task_updates' } });
+        }
+      }
 
       let doneLoop = false;
-      for (let turn = 1; turn <= this.config.maxTurns && !doneLoop; turn++) {
+      for (let turn = 1; turn <= this.maxTurnLimit && !doneLoop; turn++) {
         if (signal.aborted) {
           aborted = true;
           break;
@@ -680,11 +835,17 @@ export class AgentLoop {
           finalStop = 'aborted';
           break;
         }
+        if (this.finishRequested) {
+          this.finishRequested = false;
+          finalStop = 'end_turn';
+          doneLoop = true;
+          break;
+        }
         finalStop = stopReason;
       }
 
       if (!doneLoop && !aborted) {
-        this.emit({ type: 'error', error: `Reached maxTurns (${this.config.maxTurns}) without completing the task.` });
+        this.emit({ type: 'error', error: `Reached maxTurns (${this.maxTurnLimit}) without completing the task.` });
         finalStop = 'max_turns';
       }
     } catch (e) {
@@ -909,9 +1070,13 @@ export class AgentLoop {
       allowed = false;
       reason = `Permission denied: running non-interactively and "${tool.name}" requires approval. (Not auto-approved: modify the whitelist / config or run interactively.)`;
     } else {
+      const rawAsk = this.opts.askPermission;
+      const ask = this.opts.taskId
+        ? (r: PermissionRequest) => rawAsk({ ...r, taskId: this.opts.taskId, ...(this.opts.taskTitle ? { taskTitle: this.opts.taskTitle } : {}) })
+        : rawAsk;
       const auth = await this.gate.authorize(
         { tool, input, cwd: this.cwd, summary, diff: preview.diff, warning: preview.warning },
-        this.opts.askPermission,
+        ask,
       );
       allowed = auth.allowed;
       level = auth.level;
@@ -1002,9 +1167,18 @@ export class AgentLoop {
   // ───────────────────────────── sub-agents ─────────────────────────────
 
   private async runSubagent(req: SubagentRequest, signal?: AbortSignal): Promise<SubagentResult> {
-    if (this.depth >= 1) return { text: 'Sub-agents cannot spawn further sub-agents.', ok: false };
+    // Top-level main agent and task children (depth 1) may spawn read-only research sub-agents.
+    if (this.depth >= 2) return { text: 'Sub-agents cannot spawn further sub-agents.', ok: false };
+    if (this.depth >= 1 && !req.readonly) {
+      return { text: 'Only read-only research sub-agents are available from a child agent. Use task_report instead.', ok: false };
+    }
     if (signal?.aborted) return { text: '(sub-agent aborted)', ok: false };
-    const childSession = SessionStore.create({ configDir: this.config.configDir, cwd: this.cwd, model: this.modelAlias });
+    const childSession = SessionStore.create({
+      configDir: this.config.configDir,
+      cwd: this.cwd,
+      model: this.modelAlias,
+      parentSessionId: this.session.id,
+    });
     const child = new AgentLoop({
       config: this.config,
       cwd: this.cwd,
@@ -1013,13 +1187,20 @@ export class AgentLoop {
       mode: req.readonly ? 'normal' : this.mode,
       guiEnabled: false,
       gateway: this.gateway,
-      emit: () => undefined,
+      // Forward a compact event stream to the host so delegated work is visible (never silent).
+      emit: (ev) => {
+        if (ev.type === 'tool_start' || ev.type === 'tool_end' || ev.type === 'notice' || ev.type === 'error' || ev.type === 'turn_end') {
+          this.emit({ type: 'task_event', taskId: this.opts.taskId ?? `sub:${req.role}`, event: ev });
+        }
+      },
       askPermission: this.opts.askPermission,
       nonInteractive: this.opts.nonInteractive,
       autoApproveAll: this.opts.autoApproveAll,
       depth: this.depth + 1,
       roleLabel: req.role,
       readonlyChild: req.readonly,
+      ...(this.opts.confineToCwd ? { confineToCwd: this.opts.confineToCwd } : {}),
+      ...(this.opts.readonlyPaths && this.opts.readonlyPaths.length ? { readonlyPaths: this.opts.readonlyPaths } : {}),
     });
     const { defs } = child.getToolsForRequest();
     this.emit({ type: 'notice', text: `Sub-agent "${req.role}" started (${req.readonly ? 'read-only' : 'full'}): ${defs.map((d) => d.name).join(', ')}`, level: 'info' });
@@ -1044,6 +1225,8 @@ export class AgentLoop {
       }
       const aborted = stop === 'aborted' || Boolean(signal?.aborted);
       const ok = stop !== 'error' && !aborted;
+      // Child usage is counted in the parent session's delegated-task stats and /cost.
+      this.recordChildUsage(usage, child.stats.costUsd);
       this.emit({ type: 'notice', text: `Sub-agent "${req.role}" ${aborted ? 'aborted' : ok ? 'finished (ok)' : 'finished (error)'}${!aborted && text ? `, ${text.length} chars` : ''}.`, level: ok ? 'info' : 'warn' });
       return { text: text || (aborted ? '(sub-agent aborted)' : '(sub-agent finished without a final report)'), ok, usage };
     } catch (e) {

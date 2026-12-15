@@ -204,8 +204,8 @@ test('prompt assembler: L1/L3 system, L6 env, L7 ephemeral reminder, canonical t
   const all = registry.list({ guiEnabled: true });
   assert.deepEqual(coding.map((t) => t.name), CANONICAL_TOOL_ORDER.filter((n) => !n.startsWith('computer_')));
   assert.deepEqual(all.map((t) => t.name), CANONICAL_TOOL_ORDER);
-  assert.equal(coding.length, 9);
-  assert.equal(all.length, 14);
+  assert.equal(coding.length, 22);
+  assert.equal(all.length, 27);
 
   const asm = new PromptAssembler(
     { globalRules: 'G rule', projectRules: 'P rule', projectRulesSource: 'NEKO.md', skills: [{ name: 'deploy', description: 'Deploy helper', path: '/x/SKILL.md', source: 'global' }] },
@@ -274,7 +274,12 @@ test('cost: pricing resolution and computation', () => {
   const u = { inputTokens: 1_000_000, outputTokens: 500_000, cacheReadTokens: 0, cacheWriteTokens: 0 };
   const cost = computeCost(u, pricing);
   assert.ok(Math.abs(cost - 2) < 1e-9, `cost ${cost}`);
-  const stats = accumulateStats({ ...emptyUsage(), requests: 0, costUsd: 0, lastPromptTokens: 0, lastCacheHitRate: 0, startedAt: 0, updatedAt: 0 }, u, cost, 5);
+  const stats = accumulateStats(
+    { ...emptyUsage(), requests: 0, costUsd: 0, lastPromptTokens: 0, lastCacheHitRate: 0, startedAt: 0, updatedAt: 0, tasks: { usage: emptyUsage(), costUsd: 0 } },
+    u,
+    cost,
+    5,
+  );
   assert.equal(stats.requests, 1);
   assert.equal(stats.lastPromptTokens, 1_000_000);
 });

@@ -309,18 +309,45 @@ export interface PermissionGateOptions {
   mode: Mode;
   autoApproveEdits: boolean;
   shellWhitelist: string[];
+  /** hard-confine edit_file/write_file to this directory (delegated task worktree) */
+  confineToCwd?: string;
+  /** main workspace path that task children must not touch through shell commands */
+  mainWorkspace?: string;
+  /** directories inside the confined workspace that are read-only (linked dirs such as node_modules) */
+  readonlyPaths?: string[];
+}
+
+/** True when a shell command mentions git arguments that redirect the repository/worktree. */
+export function hasGitRedirectArgs(command: string): boolean {
+  if (/\bGIT_DIR\s*=|\bGIT_WORK_TREE\s*=|\bGIT_INDEX_FILE\s*=/i.test(command)) return true;
+  return /\bgit\b[^;&|\r\n]*\s(?:-C|--git-dir|--work-tree)(?:\s|=)/i.test(command);
+}
+
+/** True when a command line contains the given directory path (in either slash style). */
+export function commandReferencesDir(command: string, dir: string): boolean {
+  const norm = (s: string) => s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const cmd = norm(command);
+  const target = norm(dir);
+  if (!target) return false;
+  return cmd.includes(target);
 }
 
 export class PermissionGate {
   mode: Mode;
   autoApproveEdits: boolean;
   shellWhitelist: string[];
+  confineToCwd: string | null = null;
+  mainWorkspace: string | null = null;
+  readonlyPaths: string[] = [];
   private sessionCommands: string[] = [];
 
   constructor(opts: PermissionGateOptions) {
     this.mode = opts.mode;
     this.autoApproveEdits = opts.autoApproveEdits;
     this.shellWhitelist = [...opts.shellWhitelist];
+    this.confineToCwd = opts.confineToCwd ? path.resolve(opts.confineToCwd) : null;
+    this.mainWorkspace = opts.mainWorkspace ? path.resolve(opts.mainWorkspace) : null;
+    this.readonlyPaths = (opts.readonlyPaths ?? []).map((p) => path.resolve(p));
   }
 
   setMode(mode: Mode): void {
@@ -341,10 +368,46 @@ export class PermissionGate {
       return { level: 'L0', autoAllow: true };
     }
 
+    // Task orchestration tools are coordination-only; plan mode may only create readonly research tasks.
+    if (tool.name === 'task_create') {
+      const mode = String(input?.mode ?? 'edit');
+      if (this.mode === 'plan' && mode !== 'readonly') {
+        return {
+          level: 'L0',
+          autoAllow: false,
+          blocked: true,
+          reason: 'Plan mode only allows creating readonly research tasks.',
+        };
+      }
+      return { level: 'L0', autoAllow: true };
+    }
+    if (tool.name === 'task_status' || tool.name === 'task_wait' || tool.name === 'task_message' || tool.name === 'task_cancel' || tool.name === 'task_diff' || tool.name === 'task_comment' || tool.name === 'swarm_plan' || tool.name === 'board_post' || tool.name === 'board_read' || tool.name === 'send_message') {
+      return { level: 'L0', autoAllow: true };
+    }
+
     if (tool.name === 'run_shell') {
       const command = String(input?.command ?? '');
+      const confine = this.confineToCwd;
+      // Hard confinement for task children: shell cwd must stay inside the worktree.
+      if (confine) {
+        const rawCwd = typeof input?.cwd === 'string' && input.cwd.trim() ? input.cwd : '.';
+        const target = path.resolve(ctx.cwd, rawCwd);
+        if (isOutsideWorkspace(target, confine)) {
+          return {
+            level: 'L2',
+            autoAllow: false,
+            blocked: true,
+            warning: 'Shell working directory is outside your task worktree.',
+            reason: `run_shell cwd "${rawCwd}" is outside your task worktree (${confine}). Run commands inside your worktree using relative paths.`,
+          };
+        }
+      }
       const danger = detectDangerousCommand(command);
-      const whitelisted = isWhitelistedCommand(command, [...this.shellWhitelist, ...this.sessionCommands]);
+      const whitelistedRaw = isWhitelistedCommand(command, [...this.shellWhitelist, ...this.sessionCommands]);
+      const safeContext = confine
+        ? !hasGitRedirectArgs(command) && !(this.mainWorkspace && commandReferencesDir(command, this.mainWorkspace))
+        : !hasGitRedirectArgs(command);
+      const whitelisted = whitelistedRaw && safeContext;
       if (danger) {
         if (this.mode === 'plan') {
           return {
@@ -361,6 +424,13 @@ export class PermissionGate {
           warning: `Dangerous command detected (${danger}). Review carefully before allowing.`,
         };
       }
+      const warnings: string[] = [];
+      if (confine && this.mainWorkspace && commandReferencesDir(command, this.mainWorkspace)) {
+        warnings.push('Command references the main workspace path; task children should operate in their own worktree.');
+      }
+      if (confine && hasGitRedirectArgs(command)) {
+        warnings.push('Command redirects the git repository/worktree (git -C / --git-dir / --work-tree); not auto-approved.');
+      }
       const sensitive = findSensitivePathInCommand(command, ctx.cwd);
       if (sensitive) {
         if (this.mode === 'plan') {
@@ -374,16 +444,19 @@ export class PermissionGate {
         }
         return { level: 'L2', autoAllow: false, warning: `Sensitive path referenced: ${sensitive}.` };
       }
-      if (whitelisted) return { level: 'L2', autoAllow: true };
+      if (whitelisted) {
+        return warnings.length ? { level: 'L2', autoAllow: false, warning: warnings.join(' ') } : { level: 'L2', autoAllow: true };
+      }
       if (this.mode === 'plan') {
         return {
           level: 'L2',
           autoAllow: false,
           blocked: true,
+          warning: warnings.length ? warnings.join(' ') : undefined,
           reason: 'Plan mode is read-only: only whitelisted shell commands may run. Present your plan first.',
         };
       }
-      return { level: 'L2', autoAllow: false };
+      return { level: 'L2', autoAllow: false, ...(warnings.length ? { warning: warnings.join(' ') } : {}) };
     }
 
     if (tool.permission === 'L0' && !tool.mutating) {
@@ -426,6 +499,33 @@ export class PermissionGate {
         const rawPath = String(input?.path ?? '');
         const target = path.resolve(ctx.cwd, rawPath);
         const warnings: string[] = [];
+        if (this.confineToCwd) {
+          // Task child agents are HARD-confined to their worktree.
+          if (isOutsideWorkspace(target, this.confineToCwd)) {
+            return {
+              level: 'L1',
+              autoAllow: false,
+              blocked: true,
+              warning: 'Target path is outside your task worktree.',
+              reason: `Path "${rawPath}" resolves outside your task worktree (${this.confineToCwd}). You may only modify files inside your worktree — use relative paths; if the main workspace needs a change, report it instead.`,
+            };
+          }
+          const linked = this.readonlyPaths.find((p) => !isOutsideWorkspace(target, p));
+          if (linked) {
+            return {
+              level: 'L1',
+              autoAllow: false,
+              blocked: true,
+              warning: 'Target path is in a linked read-only directory.',
+              reason: `Path "${rawPath}" is inside a linked read-only directory (${linked}). Do not modify linked directories; edit files in your worktree instead.`,
+            };
+          }
+          const sens = isSensitivePath(target);
+          if (sens) warnings.push(`Sensitive path: ${sens}.`);
+          warning = warnings.length ? warnings.join(' ') : undefined;
+          // Edits inside the task worktree are auto-approved.
+          return { level: 'L1', autoAllow: !warning, warning };
+        }
         if (isOutsideWorkspace(target, ctx.cwd)) warnings.push('Target path is outside the workspace.');
         const sens = isSensitivePath(target);
         if (sens) warnings.push(`Sensitive path: ${sens}.`);
@@ -467,6 +567,7 @@ export class PermissionGate {
     switch (resp.decision) {
       case 'allow_once':
         return { allowed: true, auto: false, level: cls.level };
+      case 'allow_task':
       case 'allow_session': {
         if (cls.level === 'L1' && (req.tool.name === 'edit_file' || req.tool.name === 'write_file')) {
           this.setAutoApproveEdits(true);

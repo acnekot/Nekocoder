@@ -6,6 +6,7 @@ import type { ToolDefinition, ToolSchema } from '../types.ts';
 import { createCodingTools } from './coding.ts';
 import { createSkillTools } from './skills.ts';
 import { createGuiTools } from './gui.ts';
+import { createTaskTools, taskToolNames } from './tasks.ts';
 
 export const CANONICAL_TOOL_ORDER: string[] = [
   'read_file',
@@ -22,15 +23,16 @@ export const CANONICAL_TOOL_ORDER: string[] = [
   'computer_keyboard',
   'computer_window',
   'computer_wait',
+  ...taskToolNames(),
 ];
 
 export function toolToSchema(tool: ToolDefinition): ToolSchema {
   return { name: tool.name, description: tool.description, inputSchema: tool.inputSchema };
 }
 
-/** All built-in tools (coding + orchestration + skill + GUI). GUI ones are filtered by registry.list(). */
+/** All built-in tools (coding + orchestration + skill + GUI + task). GUI ones are filtered by registry.list(). */
 export function createDefaultTools(): ToolDefinition[] {
-  return [...createCodingTools(), ...createSkillTools(), ...createGuiTools()];
+  return [...createCodingTools(), ...createSkillTools(), ...createGuiTools(), ...createTaskTools()];
 }
 
 export interface ToolListOptions {

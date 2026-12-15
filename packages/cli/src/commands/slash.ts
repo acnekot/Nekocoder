@@ -15,8 +15,15 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'compact', argsHint: '[焦点]', description: '手动触发一次上下文压缩（可附带保留重点）' },
   { name: 'model', argsHint: '[name]', description: '查看或切换当前模型' },
   { name: 'resume', description: '浏览并恢复 ~/.nekocoder/sessions/ 中的历史会话' },
-  { name: 'cost', description: '展示本会话 Input / Output / Cache Hit Token 与估算费用' },
+  { name: 'cost', description: '展示本会话 Input / Output / Cache Hit Token 与估算费用（含各任务明细）' },
   { name: 'clear', description: '清空当前上下文开启新会话' },
+  { name: 'tasks', description: '打开任务面板（Ctrl+T）' },
+  { name: 'task', argsHint: '<id> | new <标题> | cancel <id> | retry <id> | clean', description: '委派任务：打开实时视图 / 新建 / 取消 / 重试 / 清理' },
+  { name: 'review', argsHint: '[id]', description: '打开任务审阅界面（默认最早待审阅的任务，Ctrl+R）' },
+  { name: 'merge', argsHint: '<id>', description: '不进入审阅界面直接合并任务（先预演，冲突不改主工作区）' },
+  { name: 'reject', argsHint: '<id>', description: '拒绝任务并清理它的 worktree' },
+  { name: 'swarm', argsHint: '<目标>', description: '启动蜂群：主 agent 先用 swarm_plan 出计划，再由你确认' },
+  { name: 'board', description: '查看蜂群共享黑板和消息流（Ctrl+B）' },
   { name: 'help', description: '查看快捷键与命令说明' },
 ];
 
@@ -77,6 +84,15 @@ export function helpLines(): string[] {
   lines.push('  PageUp/PageDown  翻页滚动对话（鼠标滚轮 / Shift+↑↓ / Ctrl+↑↓ 也可滚动）');
   lines.push('  Ctrl+L           重绘屏幕；Shift+拖拽 可在鼠标模式下选择复制文本');
   lines.push('  /                打开斜杠命令补全');
+  lines.push('');
+  lines.push('任务快捷键:');
+  lines.push('  Ctrl+T           打开 / 关闭任务面板');
+  lines.push('  Ctrl+R           审阅当前或最早一个待审阅任务');
+  lines.push('  Ctrl+B           蜂群黑板与消息流');
+  lines.push('  Ctrl+Y           处理下一条任务审批（y 本次 / t 本任务 / a 本会话 / n 拒绝 / e 意见）');
+  lines.push('  Ctrl+X           取消当前查看的任务（需确认）');
+  lines.push('  Alt+1…Alt+9      直接跳到第 N 个任务');
+  lines.push('  审阅视图: j/k 上下 hunk（或文件）· n/p 切文件 · Tab 切换焦点 · a 接受 · x 拒绝 · c 评论 · s 保存决定 · r 要求修改 · m 合并 · i 本轮 interdiff · Esc 返回');
   lines.push('');
   lines.push('内置命令:');
   for (const c of SLASH_COMMANDS) {
