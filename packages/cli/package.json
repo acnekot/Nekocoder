@@ -1,0 +1,13 @@
+{
+  "name": "@nekocoder/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "nekocoder terminal UI, slash commands, diff/markdown rendering and headless runner.",
+  "bin": {
+    "nekocoder": "./src/index.ts"
+  },
+  "dependencies": {
+    "@nekocoder/core": "*"
+  }
+}

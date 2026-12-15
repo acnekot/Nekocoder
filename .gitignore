@@ -1,0 +1,8 @@
+node_modules/
+drivers/**/bin/
+drivers/**/obj/
+packages/**/bin/
+dist/
+*.log
+.DS_Store
+.nekocoder/tmp/

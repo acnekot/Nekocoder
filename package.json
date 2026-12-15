@@ -1,0 +1,29 @@
+{
+  "name": "nekocoder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agentic Coding Harness CLI for Windows with a 400k KV-cache friendly context engine and host Computer Use.",
+  "bin": {
+    "nekocoder": "./packages/cli/src/index.ts"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test packages/core/test/*.test.ts packages/cli/test/*.test.ts",
+    "test:core": "node --test packages/core/test/*.test.ts",
+    "test:cli": "node --test packages/cli/test/*.test.ts",
+    "nekocoder": "node packages/cli/src/index.ts",
+    "build:driver": "dotnet build drivers/win-gui-driver/WinGuiDriver.csproj -c Release",
+    "install:driver": "node scripts/install-driver.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}
