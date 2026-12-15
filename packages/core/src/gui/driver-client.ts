@@ -15,6 +15,8 @@ export type DriverNotificationHandler = (method: string, params: Record<string, 
 
 export interface GuiDriverClientOptions {
   driverPath: string;
+  /** Human-interrupt mouse move threshold in physical pixels (passed as --human-move-px). */
+  humanMoveThresholdPx?: number;
   requestTimeoutMs?: number;
   /** called for every driver notification (event.user_interrupt, event.hotkey_kill, ...) */
   notify?: DriverNotificationHandler;
@@ -71,6 +73,7 @@ export function resolveDriverPath(config: NekoConfig, cwd?: string): string | nu
 
 export class GuiDriverClient implements GuiDriverLike {
   readonly driverPath: string;
+  private humanMoveThresholdPx?: number;
   private requestTimeoutMs: number;
   private notify?: DriverNotificationHandler;
   private onExit?: (code: number | null) => void;
@@ -85,6 +88,7 @@ export class GuiDriverClient implements GuiDriverLike {
 
   constructor(opts: GuiDriverClientOptions) {
     this.driverPath = opts.driverPath;
+    this.humanMoveThresholdPx = opts.humanMoveThresholdPx;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
     this.notify = opts.notify;
     this.onExit = opts.onExit;
@@ -136,8 +140,11 @@ export class GuiDriverClient implements GuiDriverLike {
           `win-gui-driver.exe not found at "${this.driverPath}". Build it with "npm run build:driver" (or install to ~/.nekocoder/bin/win-gui-driver.exe).`,
         );
       }
+      const args: string[] = [];
+      const px = this.humanMoveThresholdPx;
+      if (typeof px === 'number' && Number.isFinite(px) && px > 0) args.push('--human-move-px', String(Math.round(px)));
       try {
-        proc = spawn(this.driverPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+        proc = spawn(this.driverPath, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       } catch (e) {
         throw new Error(`Failed to start win-gui-driver: ${(e as Error).message}`);
       }

@@ -6,6 +6,8 @@ import {
   anthropicMessagesUrl,
   applyProjectSettings,
   buildCompactionTranscript,
+  MAX_TRANSCRIPT_CHARS,
+  findSensitivePathInCommand,
   buildEnvironmentMessage,
   buildReminderMessage,
   collectImages,
@@ -121,9 +123,17 @@ test('config: defaults merged with file + env overrides + project settings', () 
   const dir = makeTempDir();
   fs.writeFileSync(
     path.join(dir, 'config.json'),
-    JSON.stringify({ defaultModel: 'm2', models: { m2: { provider: 'p1', model: 'upstream-2', maxTokens: 1234 } }, providers: { p1: { type: 'openai', baseUrl: 'http://x', apiKey: 'k' } }, context: { hardLimit: 111 } }),
+    JSON.stringify({
+      defaultModel: 'm2',
+      models: { m2: { provider: 'p1', model: 'upstream-2', maxTokens: 1234 } },
+      providers: { p1: { type: 'openai', baseUrl: 'http://x', apiKey: 'k' } },
+      context: { hardLimit: 111 },
+      gui: { humanMoveThresholdPx: 28 },
+    }),
   );
   const cfg = loadConfig(dir);
+  assert.equal(cfg.gui.humanMoveThresholdPx, 28);
+  assert.equal(loadConfig(makeTempDir()).gui.humanMoveThresholdPx, 20, 'default human move threshold');
   assert.equal(cfg.defaultModel, 'm2');
   assert.equal(cfg.models.m2.model, 'upstream-2');
   assert.equal(cfg.models['claude-sonnet'].model, 'claude-sonnet-4-5');
@@ -275,6 +285,27 @@ test('permissions: whitelist, dangerous commands, paths, gate flow', async () =>
   assert.equal(isWhitelistedCommand('git status && rm -rf /', ['git status*']), false);
   assert.equal(isWhitelistedCommand('echo hi', ['echo *']), true);
   assert.equal(isWhitelistedCommand('npm install evil', ['npm test*', 'git status*']), false);
+  // shell control syntax must never match the read-only whitelist
+  assert.equal(isWhitelistedCommand('echo hi > out.txt', ['echo *']), false, 'redirection');
+  assert.equal(isWhitelistedCommand('echo hi >> out.txt', ['echo *']), false);
+  assert.equal(isWhitelistedCommand('echo hi < secret.txt', ['echo *']), false);
+  assert.equal(isWhitelistedCommand('git status $(node evil.js)', ['git status*']), false, 'command substitution');
+  assert.equal(isWhitelistedCommand('git status `node evil.js`', ['git status*']), false, 'backticks');
+  assert.equal(isWhitelistedCommand('echo (node evil.js)', ['echo *']), false, 'subexpression');
+  assert.equal(isWhitelistedCommand('echo $HOME', ['echo *']), false, 'variable expansion');
+  assert.equal(isWhitelistedCommand('echo "$(node evil.js)"', ['echo *']), false, 'substitution inside double quotes');
+  assert.equal(isWhitelistedCommand('echo %PATH%', ['echo *']), false, 'cmd variable expansion');
+  assert.equal(isWhitelistedCommand('echo hi\nnode evil.js', ['echo *']), false, 'newline chaining');
+  assert.equal(isWhitelistedCommand('echo "a\nnode evil.js"', ['echo *']), false, 'newline inside quotes');
+  assert.equal(isWhitelistedCommand('echo hi & node evil.js', ['echo *']), false, 'single ampersand chaining');
+  assert.equal(isWhitelistedCommand('echo hi\necho bye', ['echo *']), true, 'each whitelisted line is fine');
+  assert.equal(isWhitelistedCommand('git log --format="%h %s"', ['git log*']), true, 'quoted format strings still allowed');
+  assert.equal(isWhitelistedCommand('echo "hello world"', ['echo *']), true);
+  // sensitive path scanning for shell commands
+  assert.match(findSensitivePathInCommand('cat .env', 'C:\\work\\proj') ?? '', /dotenv/);
+  assert.match(findSensitivePathInCommand('type ~/.ssh/id_rsa', 'C:\\work\\proj') ?? '', /SSH/);
+  assert.match(findSensitivePathInCommand('cat C:\\Users\\me\\.nekocoder\\config.json', 'C:\\work\\proj') ?? '', /nekocoder config/);
+  assert.equal(findSensitivePathInCommand('cat src/index.ts', 'C:\\work\\proj'), null);
   assert.ok(detectDangerousCommand('rm -rf /'));
   assert.ok(detectDangerousCommand('Remove-Item -Recurse -Force C:\\Users'));
   assert.ok(detectDangerousCommand('git push --force origin main'));
@@ -289,6 +320,8 @@ test('permissions: whitelist, dangerous commands, paths, gate flow', async () =>
   assert.ok(isSensitivePath('C:\\proj\\.env'));
   assert.ok(isSensitivePath('C:\\Users\\me\\.nekocoder\\config.json'));
   assert.equal(isSensitivePath('C:\\proj\\src\\index.ts'), null);
+  assert.ok(isSensitivePath('~/.ssh/id_rsa'), 'raw ~ paths are recognized');
+  assert.ok(isSensitivePath('/etc/shadow'));
 
   const tools = new ToolRegistry(createDefaultTools());
   const edit = tools.get('edit_file') as ToolDefinition;
@@ -299,6 +332,20 @@ test('permissions: whitelist, dangerous commands, paths, gate flow', async () =>
   assert.equal(gate.classify(read, { path: 'a.txt' }, { cwd: 'C:\\p' }).autoAllow, true);
   assert.equal(gate.classify(shell, { command: 'echo hi' }, { cwd: 'C:\\p' }).autoAllow, true);
   assert.equal(gate.classify(shell, { command: 'node app.js' }, { cwd: 'C:\\p' }).autoAllow, false);
+  // sensitive reads ask for approval even though read_file is L0
+  const envRead = gate.classify(read, { path: '.env' }, { cwd: 'C:\\work\\proj' });
+  assert.equal(envRead.autoAllow, false);
+  assert.match(envRead.warning ?? '', /Sensitive path: dotenv/);
+  assert.equal(gate.classify(read, { path: '~/.ssh/id_rsa' }, { cwd: 'C:\\work\\proj' }).autoAllow, false);
+  // whitelisted shell reads touching sensitive paths also require approval
+  const gate2 = new PermissionGate({ mode: 'normal', autoApproveEdits: false, shellWhitelist: ['cat *', 'type *', 'echo *'] });
+  const catEnv = gate2.classify(shell, { command: 'cat .env' }, { cwd: 'C:\\work\\proj' });
+  assert.equal(catEnv.autoAllow, false);
+  assert.match(catEnv.warning ?? '', /Sensitive path referenced: dotenv/);
+  assert.equal(gate2.classify(shell, { command: 'type ~/.ssh/id_rsa' }, { cwd: 'C:\\work\\proj' }).autoAllow, false);
+  assert.equal(gate2.classify(shell, { command: 'cat src\\a.ts' }, { cwd: 'C:\\work\\proj' }).autoAllow, true);
+  const redirected = gate2.classify(shell, { command: 'echo hi > notes.txt' }, { cwd: 'C:\\work\\proj' });
+  assert.equal(redirected.autoAllow, false, 'redirected echo is not auto-approved');
   const danger = gate.classify(shell, { command: 'rm -rf /' }, { cwd: 'C:\\p' });
   assert.equal(danger.level, 'L3');
   assert.equal(danger.autoAllow, false);
@@ -318,6 +365,9 @@ test('permissions: whitelist, dangerous commands, paths, gate flow', async () =>
   assert.equal(gate.classify(edit, { path: 'a.ts' }, { cwd: 'C:\\work\\proj' }).blocked, true);
   assert.equal(gate.classify(shell, { command: 'echo hi' }, { cwd: 'C:\\work\\proj' }).autoAllow, true);
   assert.equal(gate.classify(shell, { command: 'node x.js' }, { cwd: 'C:\\work\\proj' }).blocked, true);
+  // sensitive paths are blocked in plan mode (no approval UI there)
+  assert.equal(gate.classify(shell, { command: 'cat .env' }, { cwd: 'C:\\work\\proj' }).blocked, true);
+  assert.equal(gate.classify(read, { path: '.env' }, { cwd: 'C:\\work\\proj' }).blocked, true);
   gate.setMode('normal');
 
   // authorize: ask flow
@@ -473,6 +523,25 @@ test('compaction: hot tail, cold prefix summary, screenshot collapse, preserved 
   const out3 = await compactMessages({ messages: messages.slice(0, 2), systemTokens: 0, guiActive: false, reason: 'manual', hotTailTokens: 100_000, summarize: async () => ({ text: 'x' }) });
   assert.equal(out3.coldMessageCount, 0);
   assert.equal(out3.newMessages.length, 2);
+});
+
+test('compactor: transcript total length is capped while preserving head and tail', () => {
+  const huge: Message[] = [];
+  for (let i = 0; i < 60; i++) {
+    huge.push({ role: 'user', content: [{ type: 'text', text: `MARK-USER-${i} ` + 'u'.repeat(5000) }], meta: { kind: 'user' } });
+    huge.push({ role: 'assistant', content: [{ type: 'text', text: `MARK-ASSIST-${i} ` + 'a'.repeat(5000) }] });
+  }
+  const capped = buildCompactionTranscript(huge);
+  assert.ok(capped.transcript.length <= MAX_TRANSCRIPT_CHARS, `transcript length ${capped.transcript.length} exceeds cap`);
+  const m = /transcript truncated: (\d+) chars omitted/.exec(capped.transcript);
+  assert.ok(m, 'omission marker present');
+  assert.ok(Number(m[1]) > 100_000, 'most of the transcript was omitted');
+  assert.ok(capped.transcript.includes('MARK-USER-0'), 'head (original goal) kept');
+  assert.ok(capped.transcript.includes('MARK-ASSIST-59'), 'tail (most recent cold context) kept');
+  assert.ok(!capped.transcript.includes('MARK-ASSIST-30'), 'middle omitted');
+  const small = buildCompactionTranscript(huge.slice(0, 2), undefined, 200);
+  assert.ok(small.transcript.length <= 200);
+  assert.match(small.transcript, /transcript truncated/);
 });
 
 test('session store: append, screenshots, replay with compaction, list', () => {

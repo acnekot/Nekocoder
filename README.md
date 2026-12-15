@@ -148,7 +148,7 @@ Mode: [NORMAL]  |  GUI: [OFF]  |  Workspace: D:\projects\demo (main*)
     "shellWhitelist": ["..."]         // 默认只读白名单 + 自定义前缀
   },
   "context": { "softLimit": 320000, "hardLimit": 400000, "hotTailTokens": 36000, "keepRecentScreenshots": 3 },
-  "gui": { "enabled": false, "driverPath": "", "maxLongEdge": 1280, "overlay": true, "settleMs": 350, "autoPauseOnHuman": true },
+  "gui": { "enabled": false, "driverPath": "", "maxLongEdge": 1280, "overlay": true, "settleMs": 350, "autoPauseOnHuman": true, "humanMoveThresholdPx": 20 },
   "maxTurns": 60,
   "pricing": { /* 可选：按模型别名覆盖计费 */ },
   "ignore": ["..."],
@@ -184,6 +184,8 @@ Mode: [NORMAL]  |  GUI: [OFF]  |  Workspace: D:\projects\demo (main*)
 - **编码与编排工具（默认常驻）**：`read_file`、`glob`、`grep`（L0 自动放行，只读并发）；`edit_file`、`write_file`（L1 审批 / auto-edit）；`run_shell`（L2 白名单 / 审批）；`spawn_subagent`（隔离只读调研子代理）；`todo_write`；以及按需加载的 `load_skill`。
 - **MCP**：`config.json` 或 `.nekocoder/settings.json` 中的 `mcpServers` 会在启动时拉起并发现工具，以 `mcp__<server>__<tool>` 暴露。
 - **入口截断**：大文件读取分段（800 行 / 40KB），长命令输出保留头尾并将完整日志落盘到会话临时目录，截图长边限制 `<= 1280px`。
+- **权限安全**：只读 shell 白名单对每个由 `&&` / `||` / `;` / `|` / `&` / 换行拆出的片段逐一匹配，并拒绝含重定向（`>` `<`）、命令替换/子表达式（`$()`、反引号、括号）、变量展开（`$VAR`、`%VAR%`）的片段，防止 `echo *` / `git status*` 被注入或重定向绕过；`read_file`/`glob`/`grep` 与 `cat *` 等白名单 shell 命中敏感路径（`.env`、`~/.ssh`、`~/.nekocoder/config.json`、`/etc/shadow` 等）时不会自动放行，而是要求确认并显示警告；Plan 模式下直接拦截。
+- **子代理中断**：`Esc` 的中止信号会透传给运行中的 `spawn_subagent` 子代理，立即取消其流式请求与工具调用。
 
 ### 400k 上下文引擎
 
@@ -212,7 +214,7 @@ Mode: [NORMAL]  |  GUI: [OFF]  |  Workspace: D:\projects\demo (main*)
 ### 安全与可靠性
 
 - **DPI**：进程 Per-Monitor Aware V2，窗口几何使用 DWM 扩展边框。
-- **真人礼让**：全局低级鼠标/键盘钩子；仅处理带 `LLMHF_INJECTED`/`LLKHF_INJECTED` 标记的注入事件；检测到真人鼠标移动（≥4px）、按键或点击时立即取消进行中的动作、释放已按下的键/鼠标并发出 `event.user_interrupt` 通知，Agent 暂停并提示接管。
+- **真人礼让**：全局低级鼠标/键盘钩子；忽略带 `LLMHF_INJECTED`/`LLKHF_INJECTED` 标记的自身注入事件，只响应真实（非注入）输入；检测到真人鼠标移动（≥ `gui.humanMoveThresholdPx`，默认 20 物理像素，可按鼠标 DPI 调整）、按键或点击时立即取消进行中的动作、释放已按下的键/鼠标并发出 `event.user_interrupt` 通知，Agent 暂停并提示接管。
 - **急停开关**：`Ctrl+Alt+Pause` 全局热键 → 立即暂停并取消一切动作（`event.hotkey_kill`），需 `/gui off`→`on` 或恢复后继续。
 - **Overlay**：置顶、点击穿透、不抢焦点的分层窗口，红色圆角框（ACTIVE）或琥珀色框（PAUSED）；鼠标/键盘/窗口动作时自动显示，约 1.5s 后自动隐藏，也可由 `overlay` 方法显式控制。
 - **UIPI 提权检测**：目标窗口属于管理员进程而驱动未提权时返回 `{"ok":false,"elevated_blocked":true}`，不注入任何输入。

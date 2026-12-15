@@ -119,7 +119,7 @@ export function splitCommandSegments(command: string): string[] {
       i++;
       continue;
     }
-    if (ch === ';' || ch === '|') {
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '\n' || ch === '\r') {
       segments.push(cur);
       cur = '';
       continue;
@@ -128,6 +128,39 @@ export function splitCommandSegments(command: string): string[] {
   }
   segments.push(cur);
   return segments.map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * True when a command segment contains shell syntax that can run additional
+ * commands, expand variables or redirect I/O. Such segments must never be
+ * auto-approved by the read-only whitelist even if the visible text matches a
+ * pattern such as `echo *`.
+ */
+export function hasUnsafeShellSyntax(segment: string): boolean {
+  if (segment.includes('`')) return true; // command substitution (bash) / escape (PowerShell)
+  if (/[\r\n]/.test(segment)) return true;
+  let quote: string | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      // Inside double quotes: $ expansion still executes in bash/PowerShell; %VAR% expands in cmd.
+      if (ch === '"') quote = null;
+      else if (ch === '$') return true;
+      else if (ch === '%' && /%[A-Za-z_][A-Za-z0-9_]*%/.test(segment.slice(i))) return true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '<' || ch === '>' || ch === '(' || ch === ')' || ch === '$') return true;
+    if (ch === '%' && /%[A-Za-z_][A-Za-z0-9_]*%/.test(segment.slice(i))) return true;
+  }
+  return false;
 }
 
 /** Glob-style command pattern match (`*` matches any run of characters). */
@@ -139,15 +172,16 @@ export function matchCommandPattern(command: string, pattern: string): boolean {
 }
 
 /**
- * A command is whitelisted only when EVERY chained segment is whitelisted and
- * no segment is dangerous.
+ * A command is whitelisted only when EVERY chained segment is whitelisted,
+ * contains no shell control syntax (redirection, command substitution, ...)
+ * and no segment is dangerous.
  */
 export function isWhitelistedCommand(command: string, whitelist: string[]): boolean {
   if (detectDangerousCommand(command)) return false;
   const segments = splitCommandSegments(command);
   if (segments.length === 0) return false;
   const regs = whitelist.map((p) => patternToRegExp(p));
-  return segments.every((seg) => regs.some((re) => re.test(normalizeCommand(seg))));
+  return segments.every((seg) => !hasUnsafeShellSyntax(seg) && regs.some((re) => re.test(normalizeCommand(seg))));
 }
 
 export function detectDangerousCommand(command: string): string | null {
@@ -194,7 +228,34 @@ const SENSITIVE_PATH_RULES: { pattern: RegExp; label: string }[] = [
 export function isSensitivePath(targetPath: string): string | null {
   const abs = path.resolve(targetPath);
   for (const rule of SENSITIVE_PATH_RULES) {
-    if (rule.pattern.test(abs)) return rule.label;
+    // Test both the resolved absolute path and the raw spelling (handles `~/.ssh/...`,
+    // `src/.env`, `/etc/shadow`, ... on every platform).
+    if (rule.pattern.test(abs) || rule.pattern.test(targetPath)) return rule.label;
+  }
+  return null;
+}
+
+/**
+ * Scan a shell command line for path-like tokens that point at sensitive files
+ * (e.g. `cat .env`, `type ~/.ssh/id_rsa`). Returns the sensitivity label of the
+ * first match, else null. Used so `cat *`-style whitelisted reads still ask.
+ */
+export function findSensitivePathInCommand(command: string, cwd: string): string | null {
+  const tokens = command.match(/"[^"]*"|'[^']*'|[^\s;|&<>()`]+/g) ?? [];
+  for (const rawTok of tokens) {
+    const tok = rawTok.replace(/^["']|["']$/g, '').trim();
+    if (!tok || tok.startsWith('-')) continue;
+    // Strip cmd/bash variable prefixes or common punctuation from globs/redirects.
+    const cleaned = tok.replace(/[*?]+$/g, '');
+    if (!cleaned) continue;
+    for (const candidate of new Set([tok, cleaned])) {
+      let expanded = candidate;
+      if (expanded === '~') expanded = os.homedir();
+      else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) expanded = path.join(os.homedir(), expanded.slice(2));
+      const resolved = path.resolve(cwd, expanded);
+      const label = isSensitivePath(resolved) ?? isSensitivePath(expanded);
+      if (label) return label;
+    }
   }
   return null;
 }
@@ -300,6 +361,19 @@ export class PermissionGate {
           warning: `Dangerous command detected (${danger}). Review carefully before allowing.`,
         };
       }
+      const sensitive = findSensitivePathInCommand(command, ctx.cwd);
+      if (sensitive) {
+        if (this.mode === 'plan') {
+          return {
+            level: 'L2',
+            autoAllow: false,
+            blocked: true,
+            warning: `Sensitive path referenced: ${sensitive}.`,
+            reason: 'Plan mode is read-only: commands touching sensitive paths require approval.',
+          };
+        }
+        return { level: 'L2', autoAllow: false, warning: `Sensitive path referenced: ${sensitive}.` };
+      }
       if (whitelisted) return { level: 'L2', autoAllow: true };
       if (this.mode === 'plan') {
         return {
@@ -313,6 +387,26 @@ export class PermissionGate {
     }
 
     if (tool.permission === 'L0' && !tool.mutating) {
+      // Even read-only tools must ask before touching sensitive paths (.env, ~/.ssh, ...).
+      if (tool.name === 'read_file' || tool.name === 'glob' || tool.name === 'grep') {
+        const rawPath = String(input?.path ?? '');
+        if (rawPath) {
+          const target = path.resolve(ctx.cwd, rawPath);
+          const sens = isSensitivePath(target) ?? isSensitivePath(rawPath);
+          if (sens) {
+            if (this.mode === 'plan') {
+              return {
+                level: 'L1',
+                autoAllow: false,
+                blocked: true,
+                warning: `Sensitive path: ${sens}.`,
+                reason: 'Plan mode is read-only: reading sensitive paths requires approval.',
+              };
+            }
+            return { level: 'L1', autoAllow: false, warning: `Sensitive path: ${sens}.` };
+          }
+        }
+      }
       return { level: 'L0', autoAllow: true };
     }
 

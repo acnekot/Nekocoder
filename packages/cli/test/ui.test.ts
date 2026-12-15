@@ -404,12 +404,17 @@ test('NoticeBlock, RawBlock, CompactionBlock and TodoBlock render', () => {
 
 test('summarizeToolInput and formatDuration', () => {
   assert.equal(summarizeToolInput('read_file', { path: 'src/a.ts' }), 'src/a.ts');
+  // real read_file params are start_line / end_line
+  assert.equal(summarizeToolInput('read_file', { path: 'src/a.ts', start_line: 10, end_line: 29 }), 'src/a.ts (L10-29)');
+  assert.equal(summarizeToolInput('read_file', { path: 'src/a.ts', start_line: 5 }), 'src/a.ts (L5-…)');
+  // legacy offset / limit from older sessions still summarize
   assert.equal(summarizeToolInput('read_file', { path: 'src/a.ts', offset: 10, limit: 20 }), 'src/a.ts (L10-29)');
   assert.equal(summarizeToolInput('edit_file', { path: 'x.ts' }), 'x.ts');
   assert.equal(summarizeToolInput('write_file', { path: 'y.ts' }), 'y.ts');
   assert.equal(summarizeToolInput('grep', { pattern: 'foo', path: 'src' }), '"foo" in src');
   assert.equal(summarizeToolInput('glob', { pattern: '**/*.ts' }), '**/*.ts');
   assert.ok(summarizeToolInput('run_shell', { command: 'npm test' }) === 'npm test');
+  assert.equal(summarizeToolInput('todo_write', { items: [{ title: 'a', status: 'pending' }, { title: 'b', status: 'done' }] }), '2 项待办');
   assert.equal(summarizeToolInput('todo_write', { todos: [] }), '0 项待办');
   assert.equal(summarizeToolInput('spawn_subagent', { role: 'explorer' }), 'explorer');
   assert.equal(summarizeToolInput('load_skill', { name: 'pdf' }), 'pdf');

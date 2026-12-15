@@ -46,7 +46,9 @@ logical pixels) and `norm_1000` (0..999 across the display). `screenshot` region
   child-window fallback).
 - **Human guard**: global low-level mouse/keyboard hooks run on the STA UI thread. Injected
   events (`LLMHF_INJECTED` / `LLKHF_INJECTED`) are ignored. While armed (action running, within
-  400 ms of injected input, or overlay shown active), human mouse movement >= 4 px, a mouse
+  400 ms of injected input, or overlay shown active), human mouse movement >= the configured
+  threshold (default 20 px; CLI arg `--human-move-px <n>` / `config.gui.humanMoveThresholdPx`,
+  exposed as `human_move_threshold_px` in `status`), a mouse
   button or a key press pauses automation, cancels in-flight actions, releases held inputs and
   emits `event.user_interrupt`. `Ctrl+Alt+Pause` is a kill switch (`event.hotkey_kill`) that
   pauses and cancels everything.

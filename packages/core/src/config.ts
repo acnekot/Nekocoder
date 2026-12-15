@@ -43,6 +43,7 @@ export function defaultGuiConfig(): GuiConfig {
     overlay: true,
     settleMs: 350,
     autoPauseOnHuman: true,
+    humanMoveThresholdPx: 20,
   };
 }
 
@@ -172,6 +173,10 @@ function mergeConfig(base: NekoConfig, file: Record<string, unknown>, fileDir: s
       overlay: typeof g.overlay === 'boolean' ? g.overlay : cfg.gui.overlay,
       settleMs: typeof g.settleMs === 'number' ? g.settleMs : cfg.gui.settleMs,
       autoPauseOnHuman: typeof g.autoPauseOnHuman === 'boolean' ? g.autoPauseOnHuman : cfg.gui.autoPauseOnHuman,
+      humanMoveThresholdPx:
+        typeof g.humanMoveThresholdPx === 'number' && Number.isFinite(g.humanMoveThresholdPx) && g.humanMoveThresholdPx > 0
+          ? g.humanMoveThresholdPx
+          : cfg.gui.humanMoveThresholdPx,
     };
   }
 

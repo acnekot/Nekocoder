@@ -100,12 +100,13 @@ export function summarizeToolInput(name: string, input: Record<string, unknown>)
   switch (name) {
     case 'read_file': {
       const p = str('path') ?? str('file_path') ?? str('filePath') ?? '';
-      const off = num('offset');
-      const lim = num('limit');
-      if (off || lim) {
-        const start = off ?? 1;
-        const end = lim ? start + lim - 1 : '';
-        return `${p} (L${start}-${end})`;
+      // Real tool params are start_line/end_line; keep legacy offset/limit fallback for old sessions.
+      const start = num('start_line') ?? num('offset');
+      const end =
+        num('end_line') ??
+        (num('limit') !== undefined && num('start_line') === undefined ? (num('offset') ?? 1) + (num('limit') as number) - 1 : undefined);
+      if (start !== undefined || end !== undefined) {
+        return `${p} (L${start ?? 1}-${end ?? '…'})`;
       }
       return p;
     }
@@ -121,8 +122,11 @@ export function summarizeToolInput(name: string, input: Record<string, unknown>)
     }
     case 'run_shell':
       return clip(str('command') ?? '', 80);
-    case 'todo_write':
-      return Array.isArray(input.todos) ? `${input.todos.length} 项待办` : '更新待办';
+    case 'todo_write': {
+      // Real tool param is `items`; `todos` is kept for older persisted sessions.
+      const items = Array.isArray(input.items) ? input.items : Array.isArray(input.todos) ? input.todos : null;
+      return items ? `${items.length} 项待办` : '更新待办';
+    }
     case 'spawn_subagent':
       return str('role') ?? '子代理';
     case 'load_skill':

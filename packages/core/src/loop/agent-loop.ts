@@ -276,6 +276,7 @@ export class AgentLoop {
     const driverPath = resolved ?? path.join(this.config.configDir, 'bin', 'win-gui-driver.exe');
     const client = new GuiDriverClient({
       driverPath,
+      humanMoveThresholdPx: this.config.gui.humanMoveThresholdPx,
       notify: (method, params) => this.onDriverNotification(method, params),
     });
     this.driver = client;
@@ -394,7 +395,7 @@ export class AgentLoop {
       gui: this.guiEnabled ? this.driver : null,
       todo: this.todo,
       emit: (e) => this.emit(e),
-      spawnSubagent: (req) => this.runSubagent(req),
+      spawnSubagent: (req) => this.runSubagent(req, signal),
       callMcpTool: this.mcp ? (fullName, input) => this.mcp!.callTool(fullName, input) : undefined,
     };
   }
@@ -1000,8 +1001,9 @@ export class AgentLoop {
 
   // ───────────────────────────── sub-agents ─────────────────────────────
 
-  private async runSubagent(req: SubagentRequest): Promise<SubagentResult> {
+  private async runSubagent(req: SubagentRequest, signal?: AbortSignal): Promise<SubagentResult> {
     if (this.depth >= 1) return { text: 'Sub-agents cannot spawn further sub-agents.', ok: false };
+    if (signal?.aborted) return { text: '(sub-agent aborted)', ok: false };
     const childSession = SessionStore.create({ configDir: this.config.configDir, cwd: this.cwd, model: this.modelAlias });
     const child = new AgentLoop({
       config: this.config,
@@ -1024,7 +1026,8 @@ export class AgentLoop {
     await child.init();
     try {
       const prefix = `[Role: ${req.role}]\n${req.readonly ? '(Read-only task: investigate and report; do not modify files.)\n' : ''}`;
-      const stop = await child.submit(`${prefix}${req.prompt}`);
+      // Propagate the parent's AbortSignal so Esc cancels a running sub-agent promptly.
+      const stop = await child.submit(`${prefix}${req.prompt}`, signal ? { signal } : undefined);
       const usage: Usage = {
         inputTokens: child.stats.inputTokens,
         outputTokens: child.stats.outputTokens,
@@ -1039,9 +1042,10 @@ export class AgentLoop {
           if (text) break;
         }
       }
-      const ok = stop !== 'error';
-      this.emit({ type: 'notice', text: `Sub-agent "${req.role}" finished (${ok ? 'ok' : 'error'}${text ? `, ${text.length} chars` : ''}).`, level: ok ? 'info' : 'warn' });
-      return { text: text || '(sub-agent finished without a final report)', ok, usage };
+      const aborted = stop === 'aborted' || Boolean(signal?.aborted);
+      const ok = stop !== 'error' && !aborted;
+      this.emit({ type: 'notice', text: `Sub-agent "${req.role}" ${aborted ? 'aborted' : ok ? 'finished (ok)' : 'finished (error)'}${!aborted && text ? `, ${text.length} chars` : ''}.`, level: ok ? 'info' : 'warn' });
+      return { text: text || (aborted ? '(sub-agent aborted)' : '(sub-agent finished without a final report)'), ok, usage };
     } catch (e) {
       return { text: `Sub-agent error: ${(e as Error).message}`, ok: false };
     } finally {

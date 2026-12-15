@@ -12,6 +12,10 @@ internal sealed class HumanGuard : IDisposable
 {
     public const int HotkeyId = 0x4B47;
     private const int ArmedWindowMs = 400;
+    // Retired (cancelled) CTS instances are disposed after a short grace period so in-flight
+    // waiters can observe cancellation, but the list never grows without bound.
+    private const long RetiredGraceMs = 3000;
+    private const int MaxRetiredCts = 256;
 
     private enum HookKind : byte
     {
@@ -51,7 +55,8 @@ internal sealed class HumanGuard : IDisposable
     private int _activeActions;
     private string _cancelReason = "";
     private CancellationTokenSource _chainCts = new();
-    private readonly List<CancellationTokenSource> _retiredCts = new();
+    private readonly List<(CancellationTokenSource Cts, long RetiredAt)> _retiredCts = new();
+    private volatile int _humanMoveThresholdPx = 20;
     private long _lastInjectedTick;
     private NativeMethods.POINT _lastInjectedCursor;
     private bool _hasLastInjectedCursor;
@@ -65,9 +70,10 @@ internal sealed class HumanGuard : IDisposable
     /// <summary>Invoked whenever automation is cancelled (human interrupt / pause / stop / kill), outside the lock.</summary>
     public event Action? EmergencyRelease;
 
-    public HumanGuard(Action<string, object?> notify)
+    public HumanGuard(Action<string, object?> notify, int humanMoveThresholdPx = 20)
     {
         _notify = notify;
+        _humanMoveThresholdPx = Math.Clamp(humanMoveThresholdPx, 1, 500);
         _worker = new Thread(WorkerLoop)
         {
             IsBackground = true,
@@ -90,6 +96,9 @@ internal sealed class HumanGuard : IDisposable
     {
         get { lock (_stateLock) return _overlayMode; }
     }
+
+    /// <summary>Pointer movement (physical px) that counts as a human interrupt while armed.</summary>
+    public int HumanMoveThresholdPx => _humanMoveThresholdPx;
 
     // ------------------------------------------------------------------ UI-thread install / uninstall
 
@@ -256,6 +265,7 @@ internal sealed class HumanGuard : IDisposable
         bool interrupt = false;
         bool keyEvent = false;
         int deltaPx = 0;
+        CancellationTokenSource? cancelCts = null;
 
         lock (_stateLock)
         {
@@ -274,7 +284,8 @@ internal sealed class HumanGuard : IDisposable
                     }
                     long dx = ev.X - _lastInjectedCursor.x;
                     long dy = ev.Y - _lastInjectedCursor.y;
-                    if (dx * dx + dy * dy >= 16) // >= 4 px Euclidean
+                    long threshold = _humanMoveThresholdPx;
+                    if (dx * dx + dy * dy >= threshold * threshold)
                     {
                         deltaPx = (int)Math.Round(Math.Sqrt((double)(dx * dx + dy * dy)));
                         interrupt = true;
@@ -301,12 +312,10 @@ internal sealed class HumanGuard : IDisposable
 
             if (!interrupt) return;
             _paused = true;
-            var old = ReplaceChainLocked("human");
-            // Cancel outside the lock below; capture old CTS through local via field set.
-            _pendingCancel = old;
+            cancelCts = ReplaceChainLocked("human");
         }
 
-        CancelRetiredCts();
+        if (cancelCts != null) { try { cancelCts.Cancel(); } catch { } }
         EmergencyRelease?.Invoke();
         try { PausedChanged?.Invoke(true); } catch (Exception ex) { Log.Diag("PausedChanged handler error: " + ex.Message); }
         if (keyEvent)
@@ -319,28 +328,38 @@ internal sealed class HumanGuard : IDisposable
             });
     }
 
-    // Holds the CTS that must be cancelled outside _stateLock (only touched while holding the lock).
-    private CancellationTokenSource? _pendingCancel;
-
-    private void CancelRetiredCts()
-    {
-        CancellationTokenSource? cts;
-        lock (_stateLock)
-        {
-            cts = _pendingCancel;
-            _pendingCancel = null;
-        }
-        if (cts == null) return;
-        try { cts.Cancel(); } catch { }
-    }
-
     private CancellationTokenSource ReplaceChainLocked(string reason)
     {
         _cancelReason = reason;
         var old = _chainCts;
         _chainCts = new CancellationTokenSource();
-        _retiredCts.Add(old);
+        RetireLocked(old, Environment.TickCount64);
         return old;
+    }
+
+    /// <summary>Queues a cancelled CTS for delayed disposal (caller cancels it outside the lock).</summary>
+    private void RetireLocked(CancellationTokenSource old, long now)
+    {
+        _retiredCts.Add((old, now));
+        int excess = Math.Max(0, _retiredCts.Count - MaxRetiredCts);
+        int write = 0;
+        int count = _retiredCts.Count;
+        for (int i = 0; i < count; i++)
+        {
+            var item = _retiredCts[i];
+            bool isNewest = i == count - 1;
+            bool expired = !isNewest && now - item.RetiredAt >= RetiredGraceMs;
+            bool overflow = i < excess;
+            if (expired || overflow)
+            {
+                try { item.Cts.Dispose(); } catch { }
+            }
+            else
+            {
+                _retiredCts[write++] = item;
+            }
+        }
+        if (write < count) _retiredCts.RemoveRange(write, count - write);
     }
 
     private bool IsArmedLocked(long now)
@@ -491,7 +510,7 @@ internal sealed class HumanGuard : IDisposable
             _hasLastInjectedCursor = true;
             if (_chainCts.IsCancellationRequested)
             {
-                _retiredCts.Add(_chainCts);
+                RetireLocked(_chainCts, Environment.TickCount64);
                 _chainCts = new CancellationTokenSource();
             }
         }
@@ -546,14 +565,14 @@ internal sealed class HumanGuard : IDisposable
         try { _queueSignal.Set(); } catch { }
         try { _worker.Join(1000); } catch { }
 
-        List<CancellationTokenSource> ctsList;
+        List<(CancellationTokenSource Cts, long RetiredAt)> ctsList;
         CancellationTokenSource? current;
         lock (_stateLock)
         {
-            ctsList = new List<CancellationTokenSource>(_retiredCts);
+            ctsList = new List<(CancellationTokenSource Cts, long RetiredAt)>(_retiredCts);
             current = _chainCts;
         }
-        foreach (var cts in ctsList) { try { cts.Dispose(); } catch { } }
+        foreach (var item in ctsList) { try { item.Cts.Dispose(); } catch { } }
         try { current?.Dispose(); } catch { }
         try { _queueSignal.Dispose(); } catch { }
     }

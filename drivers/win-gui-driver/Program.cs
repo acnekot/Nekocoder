@@ -57,6 +57,21 @@ internal static class Program
             Log.Diag("console encoding setup failed: " + ex.Message);
         }
 
+        int humanMovePx = 20;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--human-move-px" && i + 1 < args.Length && int.TryParse(args[i + 1], out int px))
+            {
+                humanMovePx = Math.Clamp(px, 1, 500);
+                i++;
+            }
+            else if (args[i].StartsWith("--human-move-px=", StringComparison.Ordinal) &&
+                     int.TryParse(args[i].Substring("--human-move-px=".Length), out int px2))
+            {
+                humanMovePx = Math.Clamp(px2, 1, 500);
+            }
+        }
+
         int exitCode = 0;
         ProtocolWriter? writer = null;
         Engine? engine = null;
@@ -67,7 +82,7 @@ internal static class Program
             Application.SetCompatibleTextRenderingDefault(false);
 
             writer = new ProtocolWriter(Console.OpenStandardOutput());
-            engine = new Engine(writer);
+            engine = new Engine(writer, humanMovePx);
             engine.InitializeOnUiThread();
 
             Stream stdin = Console.OpenStandardInput();
@@ -376,6 +391,7 @@ internal sealed class Engine
     private const string ElevatedError = "target window is elevated (UIPI); hand over to the user";
 
     private readonly ProtocolWriter _writer;
+    private readonly int _humanMovePx;
     private readonly ApplicationContext _context = new();
     private readonly SemaphoreSlim _inputGate = new(1, 1);
 
@@ -392,9 +408,10 @@ internal sealed class Engine
     private readonly Dictionary<long, Task> _tasks = new();
     private long _taskSeq;
 
-    public Engine(ProtocolWriter writer)
+    public Engine(ProtocolWriter writer, int humanMovePx = 20)
     {
         _writer = writer;
+        _humanMovePx = Math.Clamp(humanMovePx, 1, 500);
     }
 
     public ApplicationContext Context => _context;
@@ -403,7 +420,7 @@ internal sealed class Engine
 
     public void InitializeOnUiThread()
     {
-        _guard = new HumanGuard((method, prms) => _writer.WriteNotification(method, prms));
+        _guard = new HumanGuard((method, prms) => _writer.WriteNotification(method, prms), _humanMovePx);
         _input = new InputSimulator(_guard.NoteInjectedInput);
         _guard.EmergencyRelease += () =>
         {
@@ -733,6 +750,7 @@ internal sealed class Engine
             ("version", Program.Version),
             ("paused", _guard.Paused),
             ("overlay_visible", _guard.OverlayVisible),
+            ("human_move_threshold_px", _guard.HumanMoveThresholdPx),
             ("engine", engine),
             ("displays", dispList),
             ("cursor", Dict(("x", cx), ("y", cy))),

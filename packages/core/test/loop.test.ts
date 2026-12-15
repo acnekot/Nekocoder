@@ -682,3 +682,81 @@ test('loop: spawn_subagent runs a nested loop with restricted tools and returns 
     await server.close();
   }
 });
+
+test('loop: aborting the parent cancels a running sub-agent promptly', { timeout: 20000 }, async () => {
+  const ws = makeTempDir('neko-ws-');
+  const sseEv = (event: string, data: object): string => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  let childStartedResolve!: () => void;
+  const childStarted = new Promise<void>((r) => (childStartedResolve = r));
+  let childClosedResolve!: () => void;
+  const childClosed = new Promise<void>((r) => (childClosedResolve = r));
+  const timers: NodeJS.Timeout[] = [];
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c.toString('utf8')));
+    req.on('end', () => {
+      requests++;
+      if (requests === 1) {
+        const out = anthropicResponse({ toolCalls: [{ id: 'sub1', name: 'spawn_subagent', input: { role: 'worker', prompt: 'investigate slowly' } }] });
+        res.writeHead(out.status ?? 200, { 'content-type': 'application/json', ...(out.headers ?? {}) });
+        res.end(out.body ?? '');
+        return;
+      }
+      if (requests === 2) {
+        // Child request: stream a partial answer and stay open until the client aborts.
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(
+          sseEv('message_start', { type: 'message_start', message: { id: 'msg_child', type: 'message', role: 'assistant', model: 'mock', content: [], usage: { input_tokens: 20, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }) +
+            sseEv('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }) +
+            sseEv('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'child partial' } }),
+        );
+        childStartedResolve();
+        const t = setInterval(() => {
+          try {
+            res.write(': keep-alive\n\n');
+          } catch {
+            // ignore
+          }
+        }, 100);
+        timers.push(t);
+        res.on('close', () => {
+          clearInterval(t);
+          childClosedResolve();
+        });
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end('unexpected request');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const cfg = mockConfig(makeTempDir(), url);
+    const events: AgentEvent[] = [];
+    const { loop } = await AgentLoop.fromConfig({ cwd: ws, config: cfg, emit: (e) => events.push(e) });
+    const submitP = loop.submit('delegate to a sub-agent');
+    await childStarted;
+    const abortedAt = Date.now();
+    loop.abort();
+    const stop = await Promise.race([submitP, new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 6000))]);
+    const elapsed = Date.now() - abortedAt;
+    assert.notEqual(stop, 'timeout', 'parent submit must finish after abort');
+    assert.equal(stop, 'aborted');
+    assert.ok(elapsed < 4000, `sub-agent should abort promptly (took ${elapsed}ms)`);
+    // the child's in-flight HTTP stream is closed by the propagated abort signal
+    const closed = await Promise.race([childClosed.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 4000))]);
+    assert.equal(closed, true, 'child stream should be aborted');
+    assert.equal(loop.busy, false);
+    const te = events.find((e) => e.type === 'tool_end' && e.name === 'spawn_subagent') as Extract<AgentEvent, { type: 'tool_end' }> | undefined;
+    assert.ok(te);
+    assert.equal(te.ok, false);
+    assert.match(te.resultText, /abort/i);
+    await loop.dispose();
+  } finally {
+    for (const t of timers) clearInterval(t);
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

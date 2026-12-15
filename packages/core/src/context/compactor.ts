@@ -98,12 +98,36 @@ export function describeScreenshotAction(toolName: string, input: Record<string,
 }
 
 /**
+ * Hard cap for the flattened cold-prefix transcript. Per-message truncation
+ * alone still lets many short messages add up to an unbounded summarization
+ * prompt, so the final transcript keeps a head slice (original goals) and a
+ * tail slice (most recent cold context) with an omission marker in between.
+ */
+export const MAX_TRANSCRIPT_CHARS = 48_000;
+
+function capTranscript(transcript: string, maxChars: number): string {
+  if (maxChars <= 0 || transcript.length <= maxChars) return transcript;
+  const reserve = `\n\n... [transcript truncated: ${transcript.length} chars omitted] ...\n\n`.length;
+  const budget = Math.max(0, maxChars - reserve);
+  const headBudget = Math.floor(budget * 0.35);
+  let head = transcript.slice(0, headBudget);
+  const nlHead = head.lastIndexOf('\n');
+  if (nlHead > 0 && nlHead >= headBudget * 0.5) head = head.slice(0, nlHead);
+  let tail = transcript.slice(transcript.length - (budget - head.length));
+  const nlTail = tail.indexOf('\n');
+  if (nlTail >= 0 && nlTail <= tail.length * 0.5) tail = tail.slice(nlTail + 1);
+  const omitted = transcript.length - head.length - tail.length;
+  return `${head}\n\n... [transcript truncated: ${omitted} chars omitted] ...\n\n${tail}`;
+}
+
+/**
  * Flatten messages into a plain-text transcript. Every screenshot becomes a
  * single line `[Step N] <action> -> screenshot (WxH)`.
  */
 export function buildCompactionTranscript(
   messages: Message[],
   preservedGlobal?: Set<number>,
+  maxChars: number = MAX_TRANSCRIPT_CHARS,
 ): { transcript: string; collapsedScreenshots: number; totalScreenshots: number; stepCount: number } {
   const toolIndex = new Map<string, { name: string; input: Record<string, unknown> }>();
   for (const m of messages) {
@@ -173,7 +197,7 @@ export function buildCompactionTranscript(
     if (results.length) chunks.push(results.join('\n'));
   }
 
-  return { transcript: chunks.join('\n\n'), collapsedScreenshots: collapsed, totalScreenshots: globalImg, stepCount: step };
+  return { transcript: capTranscript(chunks.join('\n\n'), maxChars), collapsedScreenshots: collapsed, totalScreenshots: globalImg, stepCount: step };
 }
 
 /** Deterministic fallback summary used when the summarization LLM call fails. */

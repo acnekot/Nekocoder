@@ -216,6 +216,8 @@ export interface GuiConfig {
   overlay: boolean;
   settleMs: number;
   autoPauseOnHuman: boolean;
+  /** Pointer movement (in physical pixels) from the last injected position that counts as a human interrupt. */
+  humanMoveThresholdPx: number;
 }
 
 export interface ContextConfig {
